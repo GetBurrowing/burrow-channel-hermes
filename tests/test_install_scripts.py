@@ -209,6 +209,10 @@ def test_install_writes_env_plugin_and_mcp(checkout, home, env, token):
     assert cfg_text.startswith(PRE_CONFIG)
     assert token not in cfg_text
     cfg = config(home)
+    # hermes-agent 1.0 warns when mcp_servers.<name> sets any of these
+    # (tools/mcp/transport.py); the installer must write none of them.
+    deprecated = {"connect_timeout", "keepalive_interval", "oauth"}
+    assert not deprecated & set(cfg["mcp_servers"]["burrow"])
     assert cfg["mcp_servers"]["burrow"] == {
         "command": sys.executable,
         "args": [

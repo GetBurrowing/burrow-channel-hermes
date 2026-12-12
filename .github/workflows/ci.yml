@@ -26,13 +26,23 @@ permissions:
 
 jobs:
   test:
-    name: ruff + pytest
+    name: ruff + pytest (hermes-agent ${{ matrix.hermes }})
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
+    # Both legs must pass; neither may fail. fail-fast off only so a red leg
+    # does not cancel the other one's report.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - hermes: v0.21.5
+            sha: fdec926ef54391edcf6caad5f7f6761fdcccdaa2
+          - hermes: v1.0.3
+            sha: 0d1146454c1f98757ec420f14ab480c29dc8367e
     steps:
       - uses: actions/checkout@v4
-      # The adapter tests import the REAL hermes-agent gateway. Pinned to the
-      # commit the adapter was written against; bump it deliberately. Without
+      # The adapter tests import the REAL hermes-agent gateway. Each leg pins a
+      # commit the adapter must work against; bump them deliberately. Without
       # HERMES_AGENT_SRC those tests fail at collection, they never skip.
       - run: |
           git init -q "$RUNNER_TEMP/hermes-agent"
@@ -41,7 +51,7 @@ jobs:
           git -C "$RUNNER_TEMP/hermes-agent" checkout -q FETCH_HEAD
           echo "HERMES_AGENT_SRC=$RUNNER_TEMP/hermes-agent" >> "$GITHUB_ENV"
         env:
-          HERMES_AGENT_SHA: fdec926ef54391edcf6caad5f7f6761fdcccdaa2
+          HERMES_AGENT_SHA: ${{ matrix.sha }}
       - run: python3 -m venv .venv
       - run: .venv/bin/pip install -e '.[dev]'
       - run: .venv/bin/ruff check .

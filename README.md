@@ -232,6 +232,11 @@ old state with Hermes's real `SessionStore`, moves it, and checks a fresh
 store resolves each chat under `burrow` to the SAME session; its control shows
 the same lookup without the move starting a fresh session.
 
+Known limitation: on Hermes 1.0 `platform_rename.py` is not yet ported to the
+storage interface. It exits 1 (`SessionDB has no attribute '_conn'`) before
+writing anything, even with `--check`. Only a home still holding
+`startup_suite` state needs it.
+
 **burrow-cli does all of it** on `burrow hermes`'s start path (0.20.0, which
 pins this release), only while the agent is stopped, inside the same
 snapshot-and-restore transaction as its other renames. By hand, for a home
@@ -277,6 +282,12 @@ mcp_servers:
       - --token-file
       - $HERMES_HOME/mcp-tokens/burrow-platform.runtime-token
 ```
+
+On Hermes 1.0 two log lines about this server are warnings only. `'connect_timeout'
+is deprecated` (or `'keepalive_interval'`) comes from the host's own
+`mcp_servers.burrow` entry: install.sh writes only `command` and `args`, so
+delete those keys from config.yaml to silence it. `suspicious description
+content` is Hermes scanning tool descriptions; it registers the tool anyway.
 
 Why not the plain HTTP form (`url` + `headers: {Authorization: Bearer
 ${BURROW_RUNTIME_TOKEN}}`), which the first version used: Hermes resolves an
@@ -332,7 +343,9 @@ Every setting below is read as `BURROW_<X>` first and, when that is unset or
 blank, as the legacy, deprecated `SUITE_<X>`; the first use of an old name logs one
 warning per name per process (`Burrow: SUITE_URL is deprecated; set
 BURROW_URL`). A host installed by v0.2.0, whose `.env` holds only `SUITE_`
-names, keeps working after `update.sh` with no edit. The full list is
+names, keeps working after `update.sh` with no edit. That warning is this
+plugin's, not a Hermes 1.0 change: `SUITE_TRUSTED_USER_IDS is deprecated` means
+rename it to `BURROW_TRUSTED_USER_IDS` in `.env`. The full list is
 `ENV_FALLBACKS` in `hermes_burrow_channel/config.py` (pinned by a test); the
 installer's repository override follows the same rule
 (`HERMES_BURROW_CHANNEL_REPO`, then the legacy `HERMES_SUITE_CHANNEL_REPO`).

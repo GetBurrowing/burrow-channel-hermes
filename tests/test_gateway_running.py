@@ -96,11 +96,18 @@ def test_a_dead_gateway_is_not_running_and_its_stale_files_stay(home):
 
 
 def test_control_hermes_own_probe_deletes_those_stale_files(home):
-    """What ``is_gateway_running`` defaulted to: the stale pid file and lock
-    are unlinked. The test above therefore measures something."""
+    """What ``is_gateway_running`` defaulted to: stale files are unlinked. The
+    test above therefore measures something.
+
+    Both releases unlink the stale ``gateway.pid``. hermes-agent < 1.0 unlinks
+    ``gateway.lock`` too; 1.0 keeps the lock file (only the flock marks a
+    holder), so the lock is not part of the shared claim."""
     _stop(_start(home))
+    before = set(_snapshot(home))
+    assert {"gateway.pid", "gateway.lock"} <= before
     assert hermes_status.get_running_pid(home / "gateway.pid", cleanup_stale=True) is None
-    assert not (home / "gateway.pid").exists() and not (home / "gateway.lock").exists()
+    assert not (home / "gateway.pid").exists()
+    assert "gateway.pid" in before - set(_snapshot(home))
 
 
 def test_a_launch_service_gateway_without_its_pid_file_or_lock_is_running(home):
