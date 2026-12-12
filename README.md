@@ -19,6 +19,11 @@ The repository root IS the Hermes plugin directory: `plugin.yaml`
 v0.5.0 it was `startup_suite`; see "Platform rename" for moving a home that
 holds state under the old key.
 
+Hermes versions: tested in CI against hermes-agent v0.21.5 (`fdec926ef54391edcf6caad5f7f6761fdcccdaa2`)
+and v1.0.3 (`0d1146454c1f98757ec420f14ab480c29dc8367e`). On 1.0, `platform_rename.py` is a
+known limitation (see "Platform rename"), and the 1.0 log warnings are covered under
+"Burrow tools (MCP)" and "Env names".
+
 ## Install
 
 Prerequisite: Hermes Agent is installed and `hermes` is on PATH (or pass
@@ -232,6 +237,11 @@ old state with Hermes's real `SessionStore`, moves it, and checks a fresh
 store resolves each chat under `burrow` to the SAME session; its control shows
 the same lookup without the move starting a fresh session.
 
+Known limitation: on Hermes 1.0 `platform_rename.py` is not yet ported to the
+storage interface. It exits 1 (`SessionDB has no attribute '_conn'`) before
+writing anything, even with `--check`. Only a home still holding
+`startup_suite` state needs it.
+
 **burrow-cli does all of it** on `burrow hermes`'s start path (0.20.0, which
 pins this release), only while the agent is stopped, inside the same
 snapshot-and-restore transaction as its other renames. By hand, for a home
@@ -277,6 +287,12 @@ mcp_servers:
       - --token-file
       - $HERMES_HOME/mcp-tokens/burrow-platform.runtime-token
 ```
+
+On Hermes 1.0 two log lines about this server are warnings only. `'connect_timeout'
+is deprecated` (or `'keepalive_interval'`) comes from the host's own
+`mcp_servers.burrow` entry: install.sh writes only `command` and `args`, so
+delete those keys from config.yaml to silence it. `suspicious description
+content` is Hermes scanning tool descriptions; it registers the tool anyway.
 
 Why not the plain HTTP form (`url` + `headers: {Authorization: Bearer
 ${BURROW_RUNTIME_TOKEN}}`), which the first version used: Hermes resolves an
@@ -332,7 +348,9 @@ Every setting below is read as `BURROW_<X>` first and, when that is unset or
 blank, as the legacy, deprecated `SUITE_<X>`; the first use of an old name logs one
 warning per name per process (`Burrow: SUITE_URL is deprecated; set
 BURROW_URL`). A host installed by v0.2.0, whose `.env` holds only `SUITE_`
-names, keeps working after `update.sh` with no edit. The full list is
+names, keeps working after `update.sh` with no edit. That warning is this
+plugin's, not a Hermes 1.0 change: `SUITE_TRUSTED_USER_IDS is deprecated` means
+rename it to `BURROW_TRUSTED_USER_IDS` in `.env`. The full list is
 `ENV_FALLBACKS` in `hermes_burrow_channel/config.py` (pinned by a test); the
 installer's repository override follows the same rule
 (`HERMES_BURROW_CHANNEL_REPO`, then the legacy `HERMES_SUITE_CHANNEL_REPO`).
@@ -409,7 +427,7 @@ An `attention` event becomes one Hermes `MessageEvent`:
 | `message_id` | `signal.message_id` |
 | `raw_message` | the payload |
 | `text` | `wrap_untrusted(...)` around `message.content`, else `signal.prompt`; `frame_trusted(...)` instead for a trusted principal |
-| `metadata["burrow_trusted_author"]` | `True` only when the message was delivered as a trusted principal's |
+| `metadata` | empty: Hermes 1.0's native admission refuses any non-WhatsApp metadata key; the ids are in `raw_message` |
 
 `message.content` falling back to `signal.prompt` is the `system_event_prompt`
 feature the handshake declares. A dispatch with neither gets

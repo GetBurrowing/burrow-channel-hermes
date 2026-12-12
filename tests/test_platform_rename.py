@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 
 import pytest
 
@@ -31,6 +32,27 @@ from hermes_burrow_channel.platform_rename import (
     migrate_home,
     rekey,
     rewrite_target,
+)
+
+# hermes-agent 1.0's SessionDB carries only the plugin-guide methods: no
+# ``_conn`` and no ``_execute_write``, which migrate_state_db uses. Probed on
+# the feature, not a version string. platform_rename is not ported to the 1.0
+# storage interface (a known 0.5.2 limitation, tracked as a follow-up); it fails
+# in one transaction, before any write. strict=True: a port turns these red.
+LEGACY_SESSION_DB = callable(getattr(SessionDB, "_execute_write", None))
+_GAP = (
+    "platform_rename needs SessionDB._conn/_execute_write, which hermes-agent 1.0's "
+    "SessionDB does not expose; not ported to the storage interface in 0.5.2"
+)
+needs_legacy_db = pytest.mark.xfail(
+    not LEGACY_SESSION_DB, reason=_GAP, raises=AttributeError, strict=True
+)
+# main() catches the same AttributeError and exits 1, so the test sees the exit code.
+needs_legacy_db_via_main = pytest.mark.xfail(
+    not LEGACY_SESSION_DB,
+    reason=_GAP + " (main() reports it as exit 1)",
+    raises=AssertionError,
+    strict=True,
 )
 
 DM = "01a11822-e498-7001-9d40-382ab166116c"
@@ -111,9 +133,19 @@ def home(tmp_path, monkeypatch):
                 )
             )
     yield home
+    _close_all_stores()
+
+
+def _close_all_stores() -> None:
+    """Close every SessionDB this process holds. hermes-agent < 1.0 shares them
+    through ``hermes_state_registry.close_all``; 1.0 moved the registry behind
+    ``persistence_assembly.close_all_stores`` and left a stand-in without it."""
     import hermes_state_registry
 
-    hermes_state_registry.close_all()
+    close_all = getattr(hermes_state_registry, "close_all", None)
+    if close_all is None:
+        from persistence_assembly import close_all_stores as close_all
+    close_all()
 
 
 def _store(home) -> SessionStore:
@@ -177,14 +209,21 @@ def _old_home(home) -> dict[str, str]:
     return ids
 
 
-def _keys(home) -> list[str]:
-    db = SessionDB(home / "state.db", read_only=True)
+def _read(home, sql: str) -> list[tuple]:
+    """Read state.db straight through sqlite3, read-only. hermes-agent 1.0's
+    SessionDB has no ``_conn``; the file and its tables are the same on both."""
+    conn = sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True)
     try:
-        return sorted(r[0] for r in db._conn.execute("SELECT session_key FROM gateway_routing"))
+        return conn.execute(sql).fetchall()
     finally:
-        db.close()
+        conn.close()
 
 
+def _keys(home) -> list[str]:
+    return sorted(r[0] for r in _read(home, "SELECT session_key FROM gateway_routing"))
+
+
+@needs_legacy_db
 def test_routes_carry_over_to_the_new_platform_key(home):
     ids = _old_home(home)
     assert all(":startup_suite:" in k for k in _keys(home))
@@ -224,9 +263,7 @@ def test_control_without_the_move_every_chat_starts_a_fresh_session(home, tmp_pa
     """The guard firing: the same lookup on an unmigrated copy of the home
     gets a NEW session id for every chat."""
     ids = _old_home(home)
-    import hermes_state_registry
-
-    hermes_state_registry.close_all()
+    _close_all_stores()
     copy = tmp_path / "unmigrated"
     shutil.copytree(home, copy)
     store = _store(copy)
@@ -234,6 +271,7 @@ def test_control_without_the_move_every_chat_starts_a_fresh_session(home, tmp_pa
         assert store.get_or_create_session(src).session_id != ids[name], name
 
 
+@needs_legacy_db
 def test_a_second_run_moves_nothing(home):
     _old_home(home)
     assert migrate_home(home)["moved"]
@@ -242,6 +280,7 @@ def test_a_second_run_moves_nothing(home):
     assert (home / "sessions" / "sessions.json").read_bytes() == before
 
 
+@needs_legacy_db
 def test_check_counts_and_writes_nothing(home):
     _old_home(home)
     before = _keys(home)
@@ -254,14 +293,24 @@ def test_an_empty_home_has_nothing_to_move(home):
     assert migrate_home(home)["moved"] == {}
 
 
+@needs_legacy_db
 def test_a_collision_refuses_and_changes_nothing(home):
     _old_home(home)
-    db = SessionDB(home / "state.db")
+    _close_all_stores()
+    # Seed the colliding route as a copy of an existing row under the new key,
+    # through sqlite3: 1.0's SessionDB has no save_gateway_routing_entry.
+    conn = sqlite3.connect(home / "state.db")
     try:
-        scope = db._conn.execute("SELECT scope FROM gateway_routing LIMIT 1").fetchone()[0]
-        db.save_gateway_routing_entry(f"agent:main:burrow:dm:{DM}", "{}", scope=scope)
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(gateway_routing)")]
+        picked = ", ".join("?" if c == "session_key" else c for c in cols)
+        with conn:
+            conn.execute(
+                f"INSERT INTO gateway_routing ({', '.join(cols)}) "
+                f"SELECT {picked} FROM gateway_routing LIMIT 1",
+                (f"agent:main:burrow:dm:{DM}",),
+            )
     finally:
-        db.close()
+        conn.close()
     before = _keys(home)
     with pytest.raises(RouteCollision, match="burrow:dm"):
         migrate_home(home)
@@ -272,6 +321,7 @@ def test_a_collision_refuses_and_changes_nothing(home):
     )
 
 
+@needs_legacy_db
 def test_a_running_gateway_refuses_and_changes_nothing(home, monkeypatch):
     _old_home(home)
     assert platform_rename.gateway_running(home) is False  # Hermes's own answer, no gateway here
@@ -282,6 +332,7 @@ def test_a_running_gateway_refuses_and_changes_nothing(home, monkeypatch):
     assert _keys(home) == before
 
 
+@needs_legacy_db
 def test_a_real_running_gateway_refuses_and_changes_nothing(home):
     """No monkeypatch: a child holds this home's gateway lock through
     Hermes's own writers (tests/test_gateway_running.py)."""
@@ -304,6 +355,7 @@ def test_a_running_gateway_with_nothing_to_move_is_fine(home, monkeypatch):
     assert migrate_home(home)["moved"] == {}
 
 
+@needs_legacy_db_via_main
 def test_main_prints_one_json_line(home, capsys, monkeypatch):
     _old_home(home)
     assert platform_rename.main(["--hermes-home", str(home), "--check"]) == 0
@@ -317,6 +369,7 @@ def test_main_prints_one_json_line(home, capsys, monkeypatch):
     capsys.readouterr()
 
 
+@needs_legacy_db_via_main
 def test_main_refuses_with_exit_2(home, capsys, monkeypatch):
     _old_home(home)
     monkeypatch.setattr(platform_rename, "gateway_running", lambda _home: True)
@@ -330,6 +383,7 @@ def test_main_refuses_a_different_hermes_home(home, tmp_path, capsys):
     assert "is not" in json.loads(capsys.readouterr().out)["error"]
 
 
+@needs_legacy_db
 def test_a_failed_state_db_write_leaves_the_files_and_no_temporaries(home, monkeypatch):
     _old_home(home)
     files = [home / "sessions" / "sessions.json", home / "cron" / "jobs.json"]
@@ -349,6 +403,7 @@ def test_a_failed_state_db_write_leaves_the_files_and_no_temporaries(home, monke
     assert all(":startup_suite:" in k for k in _keys(home))
 
 
+@needs_legacy_db
 def test_the_rewritten_files_keep_their_mode(home):
     _old_home(home)
     jobs = home / "cron" / "jobs.json"

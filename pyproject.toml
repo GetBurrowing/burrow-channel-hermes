@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "burrow-channel-hermes"
-version = "0.5.1"
+version = "0.5.2"
 description = "Hermes Agent platform plugin for Burrow federation"
 readme = "README.md"
 license = "MIT"
@@ -20,9 +20,18 @@ dependencies = ["websockets>=15.0.1,<16"]
 
 [project.optional-dependencies]
 # ruamel.yaml + pyyaml: the only third-party imports hermes-agent's gateway
-# modules need at import time (measured at fdec926e). The adapter tests run
-# against the REAL gateway, from a checkout named by HERMES_AGENT_SRC.
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6", "ruamel.yaml", "pyyaml"]
+# modules need at import time (measured at fdec926e; 1.0.x adds python-dotenv).
+# The adapter tests run against the REAL gateway, from a checkout named by
+# HERMES_AGENT_SRC.
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+    "ruamel.yaml",
+    "pyyaml",
+    # hermes-agent 1.0 imports dotenv when a plugin loads (tests/test_plugin_load.py).
+    "python-dotenv",
+]
 
 [tool.setuptools]
 packages = ["hermes_burrow_channel"]

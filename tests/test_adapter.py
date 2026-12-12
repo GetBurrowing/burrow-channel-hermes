@@ -260,7 +260,9 @@ async def test_attention_becomes_one_message_event(live, server):
     assert event.user_name == "Ryan"
     assert event.raw_message == payload
     assert event.allow_gateway_control is False
-    assert event.metadata["burrow_task_id"] == "t-01a0d6c5"
+    assert event.raw_message["signal"]["task_id"] == "t-01a0d6c5"
+    # Hermes 1.0 native admission refuses any non-WhatsApp metadata key.
+    assert not event.metadata
 
 
 async def test_system_event_with_no_message_yields_the_prompt(live, server):

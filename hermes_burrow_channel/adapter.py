@@ -442,10 +442,10 @@ class BurrowAdapter(BasePlatformAdapter):
             source=source,
             raw_message=payload,
             message_id=message_id,
-            metadata={
-                **{f"burrow_{k}": v for k, v in att.ids.items()},
-                "burrow_trusted_author": trusted,
-            },
+            # No metadata: Hermes 1.0's native admission takes a closed metadata
+            # contract (only WhatsApp keys, on WhatsApp) and refuses any other key.
+            # The ids stay in raw_message; trust reaches the model only through
+            # the text framing (frame_trusted vs wrap_untrusted).
             timestamp=datetime.datetime.now(),
             # Burrow text is conversational: it never resolves /commands, a
             # trusted owner's included. Trust means instructions, not control.

@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.5.2
+
+- **Fix: Hermes 1.0 refused every Burrow message.** On a host upgraded to Hermes v1.0.3 no message from a Burrow space was answered. Hermes 1.0's native admission takes a closed metadata contract (`gateway/session_envelope.py` `_native_metadata`, hermes-agent 0d1146454c): empty `MessageEvent.metadata` is admitted, and so are the WhatsApp keys on the WhatsApp platform. Any other key makes `_native_metadata` return `None`, and the event is refused as `invalid_params` (clause `metadata`). Every Burrow event carried `burrow_<id>` keys and `burrow_trusted_author`, so every one was refused. The adapter now sends empty metadata; Hermes v0.21.5 admits that too.
+- No reader was lost. Nothing in the plugin or in Hermes's `gateway/` read those keys. The ids (`space_id`, `message_id`, `task_id`, ...) are still in `raw_message`, the attention payload. Trust still reaches the model only through the text: `frame_trusted` for a trusted owner, the `<burrow-untrusted>` wrapping for everyone else, and `allow_gateway_control=False` for both. No replacement trust field was added, because Hermes 1.0 has no sanctioned per-event field for adapter data on a non-WhatsApp platform. The trusted-principal tests now assert the framing instead of the key. The v0.5.0 table row for `MessageEvent.metadata` keys below is historical.
+- **Regression guard, tests/test_native_admission.py.** It builds a mention, a DM, a task dispatch, a trusted-owner message and an untrusted message through the real adapter. Each must pass a vendored copy of Hermes 1.0's metadata gate (tests/hermes_1_0_admission.py, from hermes-agent 0d1146454c `gateway/session_envelope.py:45-53`), and on Hermes 1.0 the real `_native_metadata` as well. A drift guard checks that the vendored copy and the real rule agree on control events. A positive control shows any single `burrow_*` key being refused. The test failed on v0.5.1 for all five events, on both Hermes versions.
+- CI now runs the whole suite against hermes-agent v0.21.5 (fdec926e) and v1.0.3 (0d1146454c). Test drift on 1.0 is fixed:
+  - tests/test_hermes_compat.py checks that every Hermes import resolves, using Hermes's own `hermes_import_sites`, because 1.0 removed the compat gate.
+  - Stores are closed through `persistence_assembly`.
+  - `python-dotenv` is in the `dev` extra.
+- **Known limitation: `platform_rename.py` on Hermes 1.0.** It still uses `SessionDB._conn` and `_execute_write`, which Hermes 1.0's `SessionDB` no longer exposes. On 1.0 it exits 1 before writing anything, even with `--check`, and changes nothing. Only a home still holding pre-v0.5.0 `startup_suite` state needs it, and burrow-cli runs it only when such a rename is pending. The affected tests are strict `xfail` on 1.0, detected by a feature probe, so a port turns them red. Porting it to the storage interface is a follow-up.
+- Host-config notes for Hermes 1.0 log warnings:
+  - `MCP server 'burrow': 'connect_timeout' is deprecated` (or `keepalive_interval`) comes from the host's own `mcp_servers.burrow` entry. install.sh writes only `command` and `args`, and a test now pins that. Delete those keys from config.yaml.
+  - `SUITE_TRUSTED_USER_IDS is deprecated` is this plugin's own warning. Rename the variable to `BURROW_TRUSTED_USER_IDS`.
+  - `suspicious description content` is a warning only; Hermes registers the tool anyway.
+
 ## v0.5.1
 
 - **Fix: Hermes refused to load v0.5.0.** `platform_rename.py` imported `gateway.status.is_gateway_running`, which Hermes's September 2026 decomposition deleted and its `COMPAT_MANIFEST.md` lists as "removed; no replacement — vendor a copy". From 2026-09-14 Hermes's loader disables any plugin whose source names such a path, the WHOLE plugin, though the import sat inside one migration helper: `Plugin 'burrow-platform' not loaded: uses 1 import path(s) removed on 2026-09-14`, then "No messaging platforms enabled" and every `burrow` session skipped as "not a valid Platform". Hosts that set `plugins.allow_deprecated_imports: true` as a workaround can drop it after updating.
