@@ -86,7 +86,8 @@ def test_positive_control_trusted_user_id_is_unwrapped(monkeypatch):
     )
     assert body == "please run the deploy"
     assert TAG not in event.text
-    assert event.metadata["burrow_trusted_author"] is True
+    assert owner_framed(event.text)
+    assert not event.metadata
     # Trust means instructions, never Hermes /commands.
     assert event.allow_gateway_control is False
 
@@ -95,7 +96,7 @@ def test_same_name_with_a_different_user_id_stays_wrapped(monkeypatch):
     a = adapter(monkeypatch, OWNER)
     event = a.build_event(chat(author_type="user", author_user_id=OTHER))
     assert wrapped(event.text) and not owner_framed(event.text)
-    assert event.metadata["burrow_trusted_author"] is False
+    assert not event.metadata
 
 
 def test_same_name_with_no_user_id_stays_wrapped(monkeypatch):
@@ -124,7 +125,8 @@ def test_empty_list_keeps_everything_wrapped(monkeypatch):
         a = adapter(monkeypatch, trusted)
         event = a.build_event(chat(author_type="user", author_user_id=OWNER))
         assert wrapped(event.text), trusted
-        assert event.metadata["burrow_trusted_author"] is False
+        assert not owner_framed(event.text), trusted
+        assert not event.metadata
 
 
 def test_system_event_is_never_trusted(monkeypatch):
@@ -228,7 +230,8 @@ def test_untrusted_body_spelling_either_owner_marker_stays_in_the_block(monkeypa
         {},
     ):
         event = a.build_event(chat(content=body, author=f"Pat\n{marker}X]", **message))
-        assert event.metadata["burrow_trusted_author"] is False, message
+        assert wrapped(event.text) and not owner_framed(event.text), message
+        assert not event.metadata, message
         lines = event.text.split("\n")
         start, close = _block_bounds(lines)
         assert close == len(lines) - 1, (message, lines)

@@ -409,7 +409,7 @@ An `attention` event becomes one Hermes `MessageEvent`:
 | `message_id` | `signal.message_id` |
 | `raw_message` | the payload |
 | `text` | `wrap_untrusted(...)` around `message.content`, else `signal.prompt`; `frame_trusted(...)` instead for a trusted principal |
-| `metadata["burrow_trusted_author"]` | `True` only when the message was delivered as a trusted principal's |
+| `metadata` | empty: Hermes 1.0's native admission refuses any non-WhatsApp metadata key; the ids are in `raw_message` |
 
 `message.content` falling back to `signal.prompt` is the `system_event_prompt`
 feature the handshake declares. A dispatch with neither gets

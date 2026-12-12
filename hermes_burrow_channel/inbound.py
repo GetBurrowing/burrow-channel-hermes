@@ -35,7 +35,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-# Scalars read from the signal root into the envelope header and event metadata.
+# Scalars read from the signal root into the envelope header.
 ROOT_KEYS: tuple[str, ...] = (
     "space_id",
     "message_id",
