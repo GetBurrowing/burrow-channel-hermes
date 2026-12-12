@@ -19,6 +19,11 @@ The repository root IS the Hermes plugin directory: `plugin.yaml`
 v0.5.0 it was `startup_suite`; see "Platform rename" for moving a home that
 holds state under the old key.
 
+Hermes versions: tested in CI against hermes-agent v0.21.5 (`fdec926ef54391edcf6caad5f7f6761fdcccdaa2`)
+and v1.0.3 (`0d1146454c1f98757ec420f14ab480c29dc8367e`). On 1.0, `platform_rename.py` is a
+known limitation (see "Platform rename"), and the 1.0 log warnings are covered under
+"Burrow tools (MCP)" and "Env names".
+
 ## Install
 
 Prerequisite: Hermes Agent is installed and `hermes` is on PATH (or pass
