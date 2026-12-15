@@ -503,7 +503,8 @@ Only that event is sent with `allow_gateway_control=True`
 it also unlocks approvals and control prompts, so it is never set on any other
 text. Everything else stays conversation with the flag `False`:
 
-- any other command (`/update`, `/restart`, `/approve`, `/always`, `/stop`, ...);
+- any other command (`/update`, `/restart`, `/always`, `/stop`, ...; an exact
+  `/approve` or `/deny` answers a pending flagged command instead, below);
 - any other `/model` flag (`--global`, `--runtime`, `--reasoning`,
   `--refresh`, unknown), including an em-dash spelling Hermes would read as
   a flag;
@@ -548,6 +549,37 @@ Hermes's own prompt offers "Always Approve", which writes
 not, because Burrow never rewrites the user's config.yaml. The text after
 `/new` or `/reset` is a session name only: `/new --global` names the session
 `--global`, asks first like any `/new`, and writes nothing.
+
+#### Approving a flagged command: `/approve` (once) and `/deny`
+
+When Hermes flags a command the agent wants to run (`approvals.mode`), the
+adapter renders the approval through Hermes's native hook
+(`_send_exec_approval_prompt`): the command, why it was flagged, the deadline,
+and "Reply `/approve` to run it once, or `/deny` to cancel". A trusted owner's
+reply in that chat is resolved directly in Hermes's approval queue for that
+request, only when the whole message is exactly `/approve`, `approve`,
+`/deny` or `deny` (the bare words are ones Hermes itself accepts):
+
+- `/approve` / `approve` runs the command ONCE; the same command asks again
+  next time;
+- `/deny` / `deny` refuses it.
+
+The reply names the command that was answered ("Approved once: `rm -r …`").
+A command too long to appear whole in the prompt offers only `/deny`: nobody
+approves a command whose tail they could not read.
+
+Session and always are never available from Burrow: `/approve always` writes
+`command_allowlist` into config.yaml and `/approve session` would wave every
+later match through. `/approve` with any argument, a second line or text in
+front stays conversation, and the approval times out without running. Other
+authors' replies never resolve it. If a `/new` confirm and a flagged command
+wait in the same chat at once, `approve` answers neither; reply `cancel` or
+`/deny` first.
+
+If you set `approvals.mode off` as a stopgap before 0.6.1, restore the
+default: it disables approvals for every sender, untrusted Burrow text
+included. Run `hermes config set approvals.mode smart` and then
+`hermes gateway restart`. The plugin never changes config.yaml itself.
 
 Trust is the id list in `.env`, written when the agent joins. If ownership of
 the runtime later moves to someone else, the previous owner's id stays

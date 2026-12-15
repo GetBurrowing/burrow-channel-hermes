@@ -5,15 +5,23 @@ calls the model from worker threads with a synchronous client). Every chat
 request is recorded whole, so a test can read which ``model`` a turn asked for
 and exactly which messages it sent. Replies are canned; streaming and
 non-streaming requests are both answered.
+
+A user message containing ``[[terminal: <command>]]`` is answered with a
+``terminal`` tool call running ``<command>``, one call per marker, so a test
+can make Hermes flag a dangerous command; the follow-up request, which ends
+with the tool result, gets the canned text reply.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+_TERMINAL = re.compile(r"\[\[terminal: (.+?)\]\]")
 
 
 class StubLLM:
@@ -70,12 +78,13 @@ class StubLLM:
                     n = len(stub.requests)
                 text = f"stub reply {n}"
                 model = body.get("model") or ""
+                calls = _tool_calls(body, n)
                 if body.get("stream"):
-                    self._stream(model, text)
+                    self._stream(model, text, calls)
                 else:
-                    self._json(200, _completion(model, text))
+                    self._json(200, _completion(model, text, calls))
 
-            def _stream(self, model: str, text: str) -> None:
+            def _stream(self, model: str, text: str, calls: list[dict[str, Any]]) -> None:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -86,10 +95,22 @@ class StubLLM:
                     "created": int(time.time()),
                     "model": model,
                 }
-                for delta, finish in (
-                    ({"role": "assistant", "content": text}, None),
-                    ({}, "stop"),
-                ):
+                steps = (
+                    (
+                        (
+                            {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [{"index": i, **c} for i, c in enumerate(calls)],
+                            },
+                            None,
+                        ),
+                        ({}, "tool_calls"),
+                    )
+                    if calls
+                    else (({"role": "assistant", "content": text}, None), ({}, "stop"))
+                )
+                for delta, finish in steps:
                     chunk = {
                         **base,
                         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
@@ -133,7 +154,28 @@ class StubLLM:
         return [r for r in self.agent_turns() if marker in last_user_text(r)]
 
 
-def _completion(model: str, text: str) -> dict[str, Any]:
+def _tool_calls(body: dict[str, Any], n: int) -> list[dict[str, Any]]:
+    """The ``terminal`` tool calls the LAST message asks for, when it is a user
+    message; none otherwise (a tool result, or plain conversation)."""
+    messages = body.get("messages") or []
+    if "tools" not in body or not messages or messages[-1].get("role") != "user":
+        return []
+    return [
+        {
+            "id": f"call_stub_{n}_{i}",
+            "type": "function",
+            "function": {"name": "terminal", "arguments": json.dumps({"command": command})},
+        }
+        for i, command in enumerate(_TERMINAL.findall(_text(messages[-1].get("content"))))
+    ]
+
+
+def _completion(model: str, text: str, calls: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    message: dict[str, Any] = (
+        {"role": "assistant", "content": None, "tool_calls": calls}
+        if calls
+        else {"role": "assistant", "content": text}
+    )
     return {
         "id": "chatcmpl-stub",
         "object": "chat.completion",
@@ -142,8 +184,8 @@ def _completion(model: str, text: str) -> dict[str, Any]:
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": "stop",
+                "message": message,
+                "finish_reason": "tool_calls" if calls else "stop",
             }
         ],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
