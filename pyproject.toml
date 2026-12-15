@@ -35,6 +35,13 @@ dev = [
     # tests/test_gateway_commands.py runs on every relayed /model) imports
     # requests through agent.models_dev, on both pinned commits.
     "requests",
+    # tests/test_gateway_in_loop.py builds Hermes's real GatewayRunner and runs
+    # real agent turns (against a stub model server on 127.0.0.1). These are
+    # what gateway.run and run_agent import on both pinned commits (measured
+    # in a fresh venv with only this extra).
+    "openai",
+    "httpx",
+    "psutil",
 ]
 
 [tool.setuptools]

@@ -491,7 +491,7 @@ can run exactly three Hermes commands from Burrow:
 
 | Message | Hermes receives |
 | --- | --- |
-| `/new` or `/new <name>` | the same; Hermes asks for confirmation before it starts a fresh session |
+| `/new` or `/new <name>` | the same; the agent asks for confirmation first (below) |
 | `/reset` or `/reset <name>` | the same (Hermes's alias of `/new`) |
 | `/model` | the same; Hermes replies with the configured models |
 | `/model <id> [--provider NAME]` | the same plus `--session` |
@@ -516,6 +516,38 @@ config.yaml when the config has no `model.default` / `model.provider` or sets
 `model.persist_switch_by_default` (`hermes_cli/model_switch.py`
 `resolve_persist_behavior`). A switch relayed from Burrow lands in that
 chat's session override and never rewrites config.yaml.
+
+#### Confirming `/new` and `/reset`
+
+Hermes asks before `/new` or `/reset` throws the current conversation away
+(`approvals.destructive_slash_confirm`, on by default). The adapter renders
+that question itself through Hermes's `send_slash_confirm` hook, so the owner
+answers it in the chat:
+
+1. The owner sends `/new` (or `/reset`, or either with a session name).
+2. The agent posts "Confirm /new? ... Reply `approve` to go ahead, or `cancel`
+   to leave things as they are." Nothing has changed yet.
+3. The owner replies `approve` (or `/approve`): Hermes starts the fresh
+   session and its reply is posted. `cancel` (or `/cancel`) keeps the
+   conversation.
+
+The answer is resolved directly through Hermes's `slash_confirm.resolve` for
+that one prompt (`approval.slash_confirm` on Hermes 1.0, `tools.slash_confirm`
+before). It is never relayed as `/approve` with `allow_gateway_control=True`,
+because `/approve` also approves a pending dangerous command. The reply
+resolves the prompt only when all of these hold:
+
+- it comes from a trusted owner (the same `is_trusted_author` test);
+- it is in the chat where the prompt was posted, and the prompt is not older
+  than Hermes's confirm timeout (5 minutes);
+- the whole message is exactly `approve`, `/approve`, `cancel` or `/cancel`.
+
+Anything else, including `always`, takes the normal path as conversation.
+Hermes's own prompt offers "Always Approve", which writes
+`approvals.destructive_slash_confirm: false` into config.yaml; this one does
+not, because Burrow never rewrites the user's config.yaml. The text after
+`/new` or `/reset` is a session name only: `/new --global` names the session
+`--global`, asks first like any `/new`, and writes nothing.
 
 Trust is the id list in `.env`, written when the agent joins. If ownership of
 the runtime later moves to someone else, the previous owner's id stays
@@ -671,6 +703,8 @@ reconnecting, and the adapter's `connect()` fails with code `invalid_url`.
   `BURROW_TRUSTED_USER_IDS` (empty by default). Only a trusted owner can run
   Hermes slash commands, and only `/new`, `/reset` and `/model` (forced
   session-scoped); every other message has `allow_gateway_control=False`.
+  The owner's `approve` / `cancel` answers only the confirm this adapter
+  posted, through Hermes's `slash_confirm.resolve`, never an exec approval.
 - Revoking the runtime in Burrow (or `Platform.Federation.revoke_runtime/1`)
   clears its token hash; the old token is then refused on reconnect.
 
@@ -701,6 +735,13 @@ The adapter tests run against the REAL hermes-agent gateway (base adapter,
 `MessageEvent`, `PlatformEntry`, the plugin loader, and the stream consumer),
 not a stub. Without `HERMES_AGENT_SRC` they fail at collection rather than
 skip. CI checks out the same commit.
+
+tests/test_gateway_in_loop.py goes further: it builds Hermes's real
+`GatewayRunner` on a throwaway HERMES_HOME, wires this adapter to it as the
+gateway does, and runs real agent turns against FakePhoenix as core and a stub
+OpenAI-compatible server on 127.0.0.1 (tests/stub_llm.py) that records each
+request's model and messages. The `dev` extra carries the Hermes packages the
+agent loop imports (`openai`, `httpx`, `psutil`).
 
 The runtime dependency (`websockets`) is declared in `pyproject.toml`
 `[project].dependencies`, which Hermes's package manager reads for directory

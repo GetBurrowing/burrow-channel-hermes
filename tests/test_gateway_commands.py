@@ -286,3 +286,169 @@ def test_owner_plain_text_is_unchanged(adapter):
     event = adapter.build_event(owner("hello there"))
     assert event.allow_gateway_control is False
     assert owner_framed(event.text) and event.text.endswith("\nhello there")
+
+
+# ── the /new confirm: approve or cancel from the owner, nothing else ─────
+
+
+class _FakeSlashConfirm:
+    """Stands in for Hermes's slash_confirm module: records every resolve."""
+
+    DEFAULT_TIMEOUT_SECONDS = 300
+
+    def __init__(self):
+        self.calls = []
+
+    async def resolve(self, session_key, confirm_id, choice):
+        self.calls.append((session_key, confirm_id, choice))
+        return f"resolved {choice}"
+
+
+class _FakeClient:
+    joined = True
+
+    def __init__(self):
+        self.sent = []
+
+    async def send_reply(self, space_id, content, extras=None):
+        self.sent.append((space_id, content))
+        return {"message_id": f"m-sent-{len(self.sent)}"}
+
+
+@pytest.fixture
+def confirm(adapter, monkeypatch):
+    """An adapter that has rendered a confirm in sp-dm, with the resolver and
+    the gateway hand-off recorded instead of run."""
+    fake = _FakeSlashConfirm()
+    monkeypatch.setattr(adapter_mod, "slash_confirm_module", lambda: fake)
+    adapter.client = _FakeClient()
+    handled = []
+
+    async def handle_message(event):
+        handled.append(event)
+
+    adapter.handle_message = handle_message
+    return adapter, fake, handled
+
+
+async def _render(adapter):
+    result = await adapter.send_slash_confirm(
+        chat_id="sp-dm", title="/new", message="Hermes text", session_key="sk-1", confirm_id="7"
+    )
+    assert result.success
+    return result
+
+
+async def test_send_slash_confirm_offers_approve_and_cancel_only(confirm):
+    adapter, _fake, _handled = confirm
+    await _render(adapter)
+    ((space, text),) = adapter.client.sent
+    assert space == "sp-dm"
+    assert "approve" in text and "cancel" in text
+    assert "always" not in text.lower()
+
+
+@pytest.mark.parametrize(
+    "body, choice",
+    [("approve", "once"), ("/approve", "once"), ("cancel", "cancel"), ("/cancel", "cancel")],
+)
+async def test_owner_answer_resolves_the_pending_confirm(confirm, body, choice):
+    adapter, fake, handled = confirm
+    await _render(adapter)
+    await adapter._on_attention(owner(body))
+    assert fake.calls == [("sk-1", "7", choice)]
+    assert handled == []  # never a gateway event
+    assert adapter.client.sent[-1] == ("sp-dm", f"resolved {choice}")
+    # Resolved once: a second answer is plain conversation.
+    await adapter._on_attention(owner(body))
+    assert len(fake.calls) == 1
+    (event,) = handled
+    assert event.allow_gateway_control is False
+
+
+async def test_owner_always_is_not_an_answer(confirm):
+    adapter, fake, handled = confirm
+    await _render(adapter)
+    await adapter._on_attention(owner("always"))
+    assert fake.calls == []
+    (event,) = handled
+    assert event.allow_gateway_control is False
+    assert owner_framed(event.text)
+
+
+@pytest.mark.parametrize("who", sorted(NON_OWNERS))
+async def test_non_owner_approve_does_not_resolve(confirm, who):
+    adapter, fake, handled = confirm
+    await _render(adapter)
+    await adapter._on_attention(chat("approve", **NON_OWNERS[who]))
+    assert fake.calls == []
+    (event,) = handled
+    assert event.allow_gateway_control is False
+    assert wrapped_with_nonce(event.text)
+
+
+async def test_untrusted_approve_does_not_resolve(confirm):
+    """Named for the third mutation probe: resolving without the trust check
+    fails here."""
+    adapter, fake, handled = confirm
+    await _render(adapter)
+    await adapter._on_attention(chat("approve", author_type="user", author_user_id=OTHER))
+    assert fake.calls == []
+    assert len(handled) == 1 and wrapped_with_nonce(handled[0].text)
+
+
+async def test_same_named_user_approve_does_not_resolve(confirm):
+    adapter, fake, handled = confirm
+    await _render(adapter)
+    await adapter._on_attention(
+        chat("approve", author=OWNER_NAME, author_type="user", author_user_id=OTHER)
+    )
+    assert fake.calls == []
+    assert wrapped_with_nonce(handled[0].text)
+
+
+async def test_approve_with_no_pending_confirm_is_conversation(confirm):
+    adapter, fake, handled = confirm
+    await adapter._on_attention(owner("approve"))
+    assert fake.calls == []
+    (event,) = handled
+    assert event.allow_gateway_control is False
+    assert owner_framed(event.text)
+
+
+async def test_a_confirm_in_another_chat_is_not_answered(confirm):
+    adapter, fake, handled = confirm
+    await _render(adapter)
+    msg = owner("approve")
+    msg["signal"]["space_id"] = "sp-other"
+    await adapter._on_attention(msg)
+    assert fake.calls == []
+    assert len(handled) == 1
+
+
+async def test_a_stale_confirm_is_dropped(confirm, monkeypatch):
+    adapter, fake, handled = confirm
+    await _render(adapter)
+    later = adapter_mod.time.time() + _FakeSlashConfirm.DEFAULT_TIMEOUT_SECONDS + 1
+    monkeypatch.setattr(adapter_mod.time, "time", lambda: later)
+    await adapter._on_attention(owner("approve"))
+    assert fake.calls == []
+    assert len(handled) == 1 and owner_framed(handled[0].text)
+    assert "sp-dm" not in adapter._confirms
+
+
+async def test_build_event_returns_none_for_an_answer(confirm):
+    adapter, fake, _handled = confirm
+    await _render(adapter)
+    assert adapter.build_event(owner("approve")) is None
+    # build_event alone never resolves; _on_attention does.
+    assert fake.calls == []
+
+
+def test_the_resolver_import_works_on_this_hermes():
+    """Both pinned Hermes trees expose a resolver (approval.slash_confirm at
+    1.0, tools.slash_confirm before)."""
+    module = adapter_mod.slash_confirm_module()
+    assert module is not None
+    assert callable(module.resolve)
+    assert isinstance(module.DEFAULT_TIMEOUT_SECONDS, int | float)

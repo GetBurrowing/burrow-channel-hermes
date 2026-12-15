@@ -45,6 +45,7 @@ import logging
 import mimetypes
 import os
 import re
+import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -103,6 +104,25 @@ def hermes_has_model_reset() -> bool:
         else:
             _MODEL_RESET_VERB = hasattr(model_switch, "MODEL_SWITCH_RESET_TOKEN")
     return _MODEL_RESET_VERB
+
+
+def slash_confirm_module():
+    """Hermes's slash-confirm resolver module, or None when this Hermes has none.
+
+    The module moved: ``tools.slash_confirm`` at hermes-agent fdec926e,
+    ``approval.slash_confirm`` at 1.0.3 (where ``tools.slash_confirm`` is a
+    forwarding shim). The new path is tried first. Only ``resolve`` and
+    ``DEFAULT_TIMEOUT_SECONDS`` are used: ``resolve`` runs exactly the one
+    pending confirm registered under (session_key, confirm_id) and never an
+    exec approval (those live in ``tools.approval`` / ``approval``)."""
+    try:
+        from approval import slash_confirm
+    except ImportError:
+        try:
+            from tools import slash_confirm
+        except ImportError:  # pragma: no cover - both pinned Hermes trees have one
+            return None
+    return slash_confirm
 
 
 # The gateway platform key. Hermes keys sessions, `platform_toolsets.<key>`,
@@ -218,6 +238,37 @@ def load_burrow_config(extra: dict[str, Any] | None) -> BurrowConfig:
     )
 
 
+# The answers a trusted owner may type to a confirm this adapter rendered.
+# Deliberately no "always": Hermes's "always" writes
+# approvals.destructive_slash_confirm=false into config.yaml, and Burrow never
+# rewrites the user's config.yaml.
+CONFIRM_ANSWERS = {"approve": "once", "/approve": "once", "cancel": "cancel", "/cancel": "cancel"}
+# Used only when Hermes's resolver module exposes no DEFAULT_TIMEOUT_SECONDS.
+CONFIRM_TIMEOUT_S = 300.0
+
+
+@dataclass
+class _PendingConfirm:
+    session_key: str
+    confirm_id: str
+    created_at: float
+
+
+@dataclass
+class _ConfirmAnswer:
+    """A trusted owner's reply to a pending confirm, resolved by _on_attention."""
+
+    chat_id: str
+    pending: _PendingConfirm
+    choice: str
+    reply_to: str | None
+
+
+def _confirm_timeout() -> float:
+    module = slash_confirm_module()
+    return float(getattr(module, "DEFAULT_TIMEOUT_SECONDS", CONFIRM_TIMEOUT_S))
+
+
 @dataclass
 class _Stream:
     chat_id: str
@@ -310,6 +361,10 @@ class BurrowAdapter(BasePlatformAdapter):
         self._sent_ids: OrderedDict[str, None] = OrderedDict()
         self._streams: OrderedDict[str, _Stream] = OrderedDict()
         self._spaces: dict[str, dict[str, Any]] = {}
+        # chat_id -> the slash confirm this adapter rendered there and is
+        # still waiting on (send_slash_confirm). One per chat: a newer prompt
+        # supersedes the older one, as Hermes's own registry does per session.
+        self._confirms: dict[str, _PendingConfirm] = {}
         self.client: BurrowClient | None = None
 
     @property
@@ -419,8 +474,36 @@ class BurrowAdapter(BasePlatformAdapter):
             return False
         return att.author_user_id.lower() in cfg.trusted_user_ids
 
+    def _confirm_answer(self, att: Attention, chat_id: str) -> _ConfirmAnswer | None:
+        """The pending confirm in this chat answered by a trusted owner, or None.
+
+        All three must hold: this adapter rendered a confirm in this chat that
+        is not stale; the author passes ``is_trusted_author`` (the one trust
+        test); the whole body is exactly approve, /approve, cancel or /cancel.
+        Anything else (another author, ``always``, other text) is None and the
+        message takes the normal path."""
+        pending = self._confirms.get(chat_id)
+        if pending is None:
+            return None
+        if time.time() - pending.created_at > _confirm_timeout():
+            self._confirms.pop(chat_id, None)
+            return None
+        if not self.is_trusted_author(att):
+            return None
+        choice = CONFIRM_ANSWERS.get(att.body.strip().lower())
+        if choice is None:
+            return None
+        return _ConfirmAnswer(
+            chat_id=chat_id, pending=pending, choice=choice, reply_to=att.ids.get("message_id")
+        )
+
     def build_event(self, payload: dict[str, Any]) -> MessageEvent | None:
-        """One attention payload -> one MessageEvent, or None when dropped."""
+        """One attention payload -> one MessageEvent, or None when dropped (or
+        when it answers a pending confirm, which ``_on_attention`` resolves)."""
+        result = self._classify(payload)
+        return result if isinstance(result, MessageEvent) else None
+
+    def _classify(self, payload: dict[str, Any]) -> MessageEvent | _ConfirmAnswer | None:
         att = parse_attention(payload)
         if not att.actionable:
             self._log.debug("dropping content-less attention (reason=%s)", att.ids.get("reason"))
@@ -434,6 +517,12 @@ class BurrowAdapter(BasePlatformAdapter):
             return None
 
         chat_id = att.reply_space_id or NO_SPACE_CHAT
+        # A trusted owner's approve/cancel for the confirm this adapter
+        # rendered: resolved directly through Hermes's slash_confirm, never
+        # turned into a gateway-control event (``/approve`` with the flag set
+        # would also approve a pending dangerous command).
+        if att.has_message and (answer := self._confirm_answer(att, chat_id)) is not None:
+            return answer
         space = self._spaces.get(chat_id, {})
         user_id = att.author_id or att.author or (SYSTEM_USER if not att.has_message else None)
         user_name = att.author or (LABEL if not att.has_message else None)
@@ -496,9 +585,30 @@ class BurrowAdapter(BasePlatformAdapter):
         )
 
     async def _on_attention(self, payload: dict[str, Any]) -> None:
-        event = self.build_event(payload)
-        if event is not None:
-            await self.handle_message(event)
+        result = self._classify(payload)
+        if isinstance(result, _ConfirmAnswer):
+            await self._resolve_confirm(result)
+        elif result is not None:
+            await self.handle_message(result)
+
+    async def _resolve_confirm(self, answer: _ConfirmAnswer) -> None:
+        """Run Hermes's handler for the one confirm answered and post its text."""
+        pending = answer.pending
+        # Drop first, so a second "approve" cannot reach the resolver again.
+        if self._confirms.get(answer.chat_id) is pending:
+            self._confirms.pop(answer.chat_id, None)
+        module = slash_confirm_module()
+        text = None
+        if module is not None:
+            try:
+                text = await module.resolve(pending.session_key, pending.confirm_id, answer.choice)
+            except Exception as exc:  # noqa: BLE001 - reported to the chat, never raised
+                self._log.warning("Burrow: slash confirm resolve failed: %s", type(exc).__name__)
+                text = "That confirmation could not be completed."
+        if text is None:
+            text = "That confirmation has expired or was replaced; nothing was changed."
+        if text and self._usable(answer.chat_id) is None:
+            await self._reply(answer.chat_id, text, _reply_extras(answer.reply_to))
 
     # ── outbound ─────────────────────────────────────────────────────────
 
@@ -579,6 +689,29 @@ class BurrowAdapter(BasePlatformAdapter):
         stream.text, stream.finalized, stream.persisted_id = content, True, result.message_id
         self.client.send_reply_chunk(chat_id, stream.chunk_id, content, True)
         return SendResult(success=True, message_id=message_id, raw_response=result.raw_response)
+
+    async def send_slash_confirm(
+        self, chat_id, title, message, session_key, confirm_id, metadata=None
+    ) -> SendResult:
+        """Render Hermes's destructive-slash confirm (``/new``, ``/reset``) as a
+        Burrow message and remember it, so the owner's ``approve`` or ``cancel``
+        reply resolves it (``_confirm_answer``). Hermes's own text offers
+        Approve Once / Always / Cancel and the ``/always`` reply; this prompt
+        offers approve and cancel only, because ``always`` writes config.yaml.
+        Success makes Hermes skip its text fallback."""
+        if (problem := self._usable(chat_id)) is not None:
+            return problem
+        name = str(title or "this command").strip()
+        text = (
+            f"Confirm {name}? For /new and /reset this starts a fresh session.\n\n"
+            "Reply `approve` to go ahead, or `cancel` to leave things as they are."
+        )
+        result = await self._reply(chat_id, text)
+        if result.success:
+            self._confirms[chat_id] = _PendingConfirm(
+                session_key=str(session_key), confirm_id=str(confirm_id), created_at=time.time()
+            )
+        return result
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         return False
