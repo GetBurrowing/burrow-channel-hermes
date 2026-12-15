@@ -51,13 +51,27 @@ progress lines, is there answer text) and shows the text Hermes gave it.
   last line) on the turn's ``reply_chunk``. The next step replaces it.
 - Answer text present: the answer only. Once a stream has shown answer text it
   never shows a step again (steps and answer never share a bubble).
-- Finalize with answer text: persisted as a ``reply`` first, then done:true.
+- Finalize with answer text: held, then persisted as a ``reply`` once the turn
+  has ended (see "Turn end"), then done:true.
 - Finalize with no answer (a step-only turn, or Hermes's placeholder): done:true
   only, nothing persisted, and True is returned. Measured on both pinned
   Hermes trees: returning False there makes Hermes post the placeholder
   through ``send`` as a message, and returning True still lets Hermes send the
   real answer through ``send`` (its recorded payload does not match the answer).
 - Any frame after a persisted answer for the same turn is dropped.
+
+Turn end (a bubble never outlives its turn; a stopped half-answer is never
+lost). Measured on both pinned Hermes trees: when the model stream dies
+mid-answer, Hermes seals the native stream with the partial as an ordinary
+finalize frame, then sends its final response (the partial plus its own error
+text) through ``send``. So a finalized answer is held until the turn ends, at
+the first of: (1) a frame of a new turn in that chat; (2) a plain ``send`` to
+that chat: one that repeats or extends the answer is Hermes delivering it, and
+from a final-response sender, one that extends a HELD answer is the stopped
+case; (3) Hermes's turn-end ``stop_typing`` (from ``_hmwa_stop_typing_for_turn``)
+plus ``TURN_END_GRACE_S``. A stopped turn's answer posts once with any open
+code fence closed and the note ``steps.STOPPED_NOTE``; Hermes's error text
+follows as its own message. ``disconnect()`` and a rejoin close open bubbles.
 
 Classification depends on PRIVATE Hermes internals (``_tool_progress_lines``,
 ``_accumulated``, ``cfg.cursor``), so every Hermes pin bump re-runs the drift
@@ -113,7 +127,7 @@ from .config import (
 from .envelope import frame_trusted, wrap_untrusted
 from .inbound import Attention, parse_attention
 from .redact import RedactingLogger
-from .steps import step_line
+from .steps import step_line, stopped_message
 
 logger = logging.getLogger(__name__)
 
@@ -323,6 +337,12 @@ class _StepStream:
     reply_extras: dict[str, str] | None = None
     # The text the bubble shows now; None until something was sent.
     shown: str | None = None
+    # The answer as streamed, before Hermes's display fence close and cursor.
+    answer_raw: str = ""
+    # A finalized answer held until the turn ends (see "Turn end").
+    final_text: str | None = None
+    # Hermes's turn-end stop_typing was seen and no frame came after it.
+    turn_ended: bool = False
 
 
 # How Hermes joins answer text and progress lines in one native frame
@@ -335,8 +355,27 @@ CONSUMER_SEARCH_DEPTH = 8
 # The Hermes functions whose ``send`` is a tool-progress line on the fallback
 # progress queue (fdec: gateway/run_turn_runner.py, 1.0: run_turn_progress.py).
 PROGRESS_SENDERS = frozenset({"_send_progress_text"})
+# The Hermes functions that deliver a turn's final response through ``send``
+# (gateway/platforms/base.py ``send_final_ledgered`` / ``_send_final_text`` on
+# both pinned trees; 1.0 adds base_delivery_ledger.py ``send_ledgered_final``).
+FINAL_SENDERS = frozenset({"send_final_ledgered", "_send_final_text", "send_ledgered_final"})
+# The Hermes method that stops typing once a turn's agent run is over
+# (fdec: gateway/run_turn.py, 1.0: gateway/run_turn_persistence.py).
+TURN_END_TYPING_STOPPER = "_hmwa_stop_typing_for_turn"
+# How deep ``send`` / ``stop_typing`` look for those callers.
+CALLER_SEARCH_DEPTH = 12
+# After the turn-end stop_typing, how long a stream waits for Hermes's final
+# send before it is settled (measured: that send lands within ~20 ms).
+TURN_END_GRACE_S = 1.5
+# A finalized answer is persisted at the latest this long after its finalize
+# frame, even when no turn-end signal arrives.
+FINAL_HOLD_CAP_S = 5.0
+# A final send repeating a stream answer persisted this recently is a duplicate.
+RECENT_PERSIST_S = 30.0
 
 _FALLBACK_WARNED = False
+# Missing Hermes signals already warned about, once per process each.
+_SIGNAL_WARNED: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -406,6 +445,79 @@ def _called_from_progress_sender(start: Any) -> bool:
             return True
         frame = frame.f_back
     return False
+
+
+def _caller_named(start: Any, names: frozenset[str] | set[str]) -> bool:
+    """True when a function named in ``names`` from a ``gateway.`` module is
+    on the call stack above ``start`` (read from code names, never text)."""
+    frame = start
+    for _ in range(CALLER_SEARCH_DEPTH):
+        if frame is None:
+            return False
+        if frame.f_code.co_name in names and str(frame.f_globals.get("__name__", "")).startswith(
+            "gateway."
+        ):
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _hermes_fence_closer():
+    """Hermes's own display fence closer (gateway/stream_consumer_fences.py
+    ``ensure_closed_code_fences``, both pinned trees), or None."""
+    try:
+        from gateway.stream_consumer_fences import ensure_closed_code_fences
+    except Exception:  # noqa: BLE001 - a Hermes without it adds no closer
+        return None
+    return ensure_closed_code_fences
+
+
+def _missing_turn_end_signals() -> list[str]:
+    """The Hermes turn-end signals this adapter reads that this Hermes lacks."""
+    missing = []
+    try:
+        from gateway.platforms.base import BasePlatformAdapter as _Base
+        from gateway.run import GatewayRunner
+    except Exception:  # noqa: BLE001
+        return ["gateway.run.GatewayRunner"]
+    if not hasattr(GatewayRunner, TURN_END_TYPING_STOPPER):
+        missing.append(f"GatewayRunner.{TURN_END_TYPING_STOPPER}")
+    if not any(hasattr(_Base, name) for name in FINAL_SENDERS):
+        missing.append("a final-send function (" + ", ".join(sorted(FINAL_SENDERS)) + ")")
+    return missing
+
+
+def _undo_display_close(text: str) -> str:
+    """The answer before Hermes closed its open code fence for display.
+
+    Hermes's native frames carry ``ensure_closed_code_fences(raw [+ cursor])``;
+    its final send carries the raw text. Undone with Hermes's own function: the
+    shortest suffix whose removal it would re-add. Without it, ``text``."""
+    close = _hermes_fence_closer()
+    if close is None:
+        return text
+    for cut in (1, 4, 5):
+        if len(text) > cut and close(text[:-cut]) == text:
+            return text[:-cut]
+    return text
+
+
+def _strip_cursor(text: str, cursor: str) -> str:
+    """``text`` without Hermes's trailing cursor. Inside an open code block
+    Hermes closes the fence AFTER the cursor ("x ▉\n```"), so the cursor is
+    found before such a display close too. Returns the raw (unclosed) text."""
+    if not cursor:
+        return text
+    if text.endswith(cursor):
+        return text[: -len(cursor)]
+    raw = _undo_display_close(text)
+    if raw != text and raw.endswith(cursor):
+        return raw[: -len(cursor)]
+    return text
+
+
+def _answer_stem(text: str) -> str:
+    return _undo_display_close(text.rstrip()).rstrip()
 
 
 def _last_line(text: str) -> str:
@@ -499,6 +611,11 @@ class BurrowAdapter(BasePlatformAdapter):
         # holds steps that reached ``send`` before the turn's native stream
         # started (Hermes's progress queue); the stream adopts that bubble.
         self._step_streams: OrderedDict[tuple[str, Any], _StepStream] = OrderedDict()
+        # (chat_id, turn_id) -> the timer that settles that stream (turn end).
+        self._stream_timers: dict[tuple[str, Any], asyncio.Task] = {}
+        # chat_id -> (answer stem, monotonic time, message id) of the stream
+        # answer last persisted there, so a repeat of it is not posted again.
+        self._recent: dict[str, tuple[str, float, Any]] = {}
         self._spaces: dict[str, dict[str, Any]] = {}
         # chat_id -> the slash confirm this adapter rendered there and is
         # still waiting on (send_slash_confirm). One per chat: a newer prompt
@@ -532,6 +649,7 @@ class BurrowAdapter(BasePlatformAdapter):
             cfg,
             on_attention=self._on_attention,
             on_spaces_manifest=self._on_spaces_manifest,
+            on_joined=self._on_joined,
             on_fatal=lambda _exc: fatal.set(),
             logger=logging.getLogger(f"{__name__}.client"),
         )
@@ -559,10 +677,18 @@ class BurrowAdapter(BasePlatformAdapter):
             )
         self._mark_connected()
         self._log.info("Burrow: joined runtime:%s", cfg.runtime_id)
+        self._check_turn_end_signals()
         self._wire_plugin_handlers(None)
         return True
 
     async def disconnect(self) -> None:
+        try:
+            await self._close_all_bubbles()
+        except Exception as exc:  # noqa: BLE001 - shutdown goes on regardless
+            self._log.warning("Burrow: closing open bubbles failed: %s", type(exc).__name__)
+        for task in self._stream_timers.values():
+            task.cancel()
+        self._stream_timers.clear()
         try:
             self._release_platform_lock()
         except Exception:  # noqa: BLE001 - releasing a lock we never took is fine
@@ -837,12 +963,202 @@ class BurrowAdapter(BasePlatformAdapter):
         if stream.shown is not None:
             self.client.send_reply_chunk(chat_id, stream.chunk_id, stream.shown, True)
 
+    def _warn_signal(self, missing: str, effect: str) -> None:
+        """Once per process per missing Hermes signal: names it, never text."""
+        if missing in _SIGNAL_WARNED:
+            return
+        _SIGNAL_WARNED.add(missing)
+        self._log.warning("Burrow: this Hermes has no %s; %s", missing, effect)
+
+    def _check_turn_end_signals(self) -> None:
+        for missing in _missing_turn_end_signals():
+            self._warn_signal(
+                missing,
+                "a stopped turn's bubble may stay open until the next message, and a "
+                f"finished answer can post up to {FINAL_HOLD_CAP_S:.0f}s late",
+            )
+        if _hermes_fence_closer() is None:
+            self._warn_signal(
+                "gateway.stream_consumer_fences.ensure_closed_code_fences",
+                "a cursor or a stopped answer inside a code block may be shown or posted "
+                "slightly differently",
+            )
+
+    # ── turn end ─────────────────────────────────────────────────────────
+
+    def _open_streams(self, chat_id: str | None = None) -> list[tuple[Any, _StepStream]]:
+        return [
+            (key, stream)
+            for key, stream in self._step_streams.items()
+            if not stream.closed and (chat_id is None or key[0] == chat_id)
+        ]
+
+    def _cancel_timer(self, key: Any) -> None:
+        task = self._stream_timers.pop(key, None)
+        if task is not None:
+            task.cancel()
+
+    def _arm(self, key: Any, delay: float, *, stopped: bool) -> None:
+        """Settle the stream ``delay`` seconds from now unless something else does."""
+        self._cancel_timer(key)
+
+        async def fire() -> None:
+            await asyncio.sleep(delay)
+            self._stream_timers.pop(key, None)
+            stream = self._step_streams.get(key)
+            if stream is not None and not stream.closed:
+                await self._settle(key, stream, stopped=stopped)
+
+        self._stream_timers[key] = asyncio.ensure_future(fire())
+
+    async def _settle(self, key: Any, stream: _StepStream, *, stopped: bool) -> None:
+        """End a stream's bubble for good. A held final answer is persisted as
+        it is; with ``stopped``, an unfinalized answer is persisted as a stopped
+        half-answer (S3x); a stream with no answer persists nothing (S5). Then
+        done:true."""
+        if stream.closed:
+            return
+        stream.closed = True
+        self._cancel_timer(key)
+        chat_id = key[0]
+        text = None
+        if stream.final_text is not None:
+            text = stream.final_text
+        elif stopped and stream.has_answer and stream.answer_raw.strip():
+            text = stopped_message(stream.answer_raw)
+        if text is not None and self._usable(chat_id) is None:
+            result = await self._reply(chat_id, text, stream.reply_extras)
+            if result.success:
+                stream.persisted_id = result.message_id
+                stem = _answer_stem(stream.final_text or stream.answer_raw)
+                self._recent[chat_id] = (stem, time.monotonic(), result.message_id)
+            else:
+                self._log.warning(
+                    "Burrow: the answer of a finished turn could not be posted: %s", result.error
+                )
+        if self._usable(chat_id) is None:
+            self._close_bubble(chat_id, stream)
+
+    def _retire(self, key: Any, stream: _StepStream) -> None:
+        """Close a stream whose answer Hermes is posting itself (no persist)."""
+        stream.closed = True
+        stream.final_text = None
+        self._cancel_timer(key)
+        self._close_bubble(key[0], stream)
+
+    async def _plain_send(
+        self, chat_id: str, text: str, reply_to: Any, *, final: bool
+    ) -> SendResult | None:
+        """A plain ``send`` while a stream of that chat is open (turn-end
+        signal 2). ``final``: Hermes's final-response delivery, or any send
+        after its turn-end stop_typing. A send that repeats or extends the
+        stream's answer is Hermes delivering that answer itself; only a final
+        send can mark the turn stopped. Returns the result when handled here,
+        None when the caller persists ``text`` as usual."""
+        extras = _reply_extras(reply_to)
+        streams = self._open_streams(chat_id)
+        if not streams:
+            return await self._recent_duplicate(chat_id, text, extras) if final else None
+        answered = [(k, s) for k, s in streams if s.has_answer]
+        keep = answered[-1] if answered else None
+        if final:
+            for key, stream in streams:
+                if (key, stream) != keep:
+                    await self._settle(key, stream, stopped=True)
+        if keep is None:
+            return None  # no answer text: the send is Hermes's own message
+        key, stream = keep
+        held = stream.final_text is not None
+        answer = stream.final_text if held else stream.answer_raw
+        stem = _answer_stem(answer)
+        if text.rstrip() in (answer.rstrip(), stem) or _answer_stem(text) == stem:
+            # Hermes's fallback final repeats the streamed answer: one row.
+            self._retire(key, stream)
+            return await self._reply(chat_id, text, extras or stream.reply_extras)
+        if stem and text.startswith(stem) and text[len(stem) :].strip():
+            if not held or not final:
+                # The full answer after Hermes left the native lane: one row.
+                self._retire(key, stream)
+                return await self._reply(chat_id, text, extras or stream.reply_extras)
+            # Hermes sealed the stopped partial, then sends partial + its own
+            # error: the partial posts once with the note, the error after it.
+            stream.final_text, stream.answer_raw = None, stem
+            await self._settle(key, stream, stopped=True)
+            return await self._reply(chat_id, text[len(stem) :].lstrip("\n"), extras)
+        # Something else is the final: a held answer posts as it is, an
+        # unfinalized one as a stopped half-answer; then the send, as usual.
+        # A send that is not final (a status line, commentary) leaves it open.
+        if final:
+            await self._settle(key, stream, stopped=True)
+        return None
+
+    async def _recent_duplicate(
+        self, chat_id: str, text: str, extras: dict[str, str] | None
+    ) -> SendResult | None:
+        """A final send that repeats (or extends) a stream answer this adapter
+        just persisted: the repeat is not posted again."""
+        recent = self._recent.get(chat_id)
+        if recent is None or time.monotonic() - recent[1] > RECENT_PERSIST_S or not recent[0]:
+            return None
+        stem, _at, message_id = recent
+        if text.rstrip() == stem or _answer_stem(text) == stem:
+            self._recent.pop(chat_id, None)
+            return SendResult(success=True, message_id=message_id)
+        if text.startswith(stem) and text[len(stem) :].strip():
+            self._recent.pop(chat_id, None)
+            return await self._reply(chat_id, text[len(stem) :].lstrip("\n"), extras)
+        return None
+
+    async def _close_all_bubbles(self) -> None:
+        """Disconnect (S5d): core keeps a participant's bubbles after it leaves,
+        so every open bubble gets done:true while the socket is still up. A held
+        final answer is persisted first; a half-answer still streaming is lost."""
+        client = self.client
+        if client is None or not client.joined:
+            return
+        for key, stream in self._open_streams():
+            stream.closed = True
+            self._cancel_timer(key)
+            if stream.final_text is not None:
+                await self._reply(key[0], stream.final_text, stream.reply_extras)
+            if stream.shown is not None:
+                await self._push_done(key[0], stream.chunk_id, stream.shown)
+        for stream in self._streams.values():
+            if not stream.finalized:
+                stream.finalized = True
+                await self._push_done(stream.chat_id, stream.chunk_id, stream.text)
+
+    async def _push_done(self, chat_id: str, chunk_id: str, text: str) -> None:
+        payload = {"space_id": chat_id, "chunk_id": chunk_id, "text": text, "done": True}
+        try:
+            await self.client.push("reply_chunk", payload, chat_id)
+        except BurrowError as exc:
+            self._log.debug("closing bubble in %s not acked: %s", chat_id, type(exc).__name__)
+
+    def _on_joined(self) -> None:
+        """After a reconnect: bubbles open before the drop get done:true (core
+        never saw their end), and a stream that goes on opens a fresh bubble."""
+        client = self.client
+        if client is None:
+            return
+        for key, stream in self._open_streams():
+            if stream.shown is not None:
+                client.send_reply_chunk(key[0], stream.chunk_id, stream.shown, True)
+                stream.chunk_id, stream.shown = str(uuid.uuid4()), None
+        for handle, stream in list(self._streams.items()):
+            if not stream.finalized:
+                client.send_reply_chunk(stream.chat_id, stream.chunk_id, stream.text, True)
+                stream.finalized = True
+                self._streams.pop(handle, None)
+
+    # ── native frames ────────────────────────────────────────────────────
+
     async def send_stream_frame(
         self, text, *, finalize=False, chat_id=None, reply_to=None, turn_id=None, **_kw
     ) -> bool:
         """One native frame from Hermes's stream consumer. Returns True when
-        handled; False only when a finalize could not be persisted, so Hermes
-        falls back to its own send path."""
+        handled; False only when the chat cannot be written to at a finalize,
+        so Hermes falls back to its own send path."""
         # Before the first await: the consumer's state as of this frame.
         view = _consumer_view(sys._getframe(1))
         if not view.found:
@@ -854,34 +1170,48 @@ class BurrowAdapter(BasePlatformAdapter):
         stream = self._step_streams.get(key)
         if stream is not None and stream.closed:
             return True  # a late frame after the answer landed (S4+): dropped
+        if stream is not None and stream.final_text is not None:
+            # A frame after a held final: that answer is complete; post it and
+            # drop this frame, as for any frame after the answer landed.
+            await self._settle(key, stream, stopped=False)
+            return True
         if stream is None:
             stream = self._step_stream(chat_id, turn_id, reply_to)
-        if view.cursor and text.endswith(view.cursor):
-            text = text[: -len(view.cursor)]
+            if turn_id is not None:
+                # A new turn in this chat (turn-end signal 1): earlier streams end.
+                for other_key, other in self._open_streams(chat_id):
+                    if other_key != key:
+                        await self._settle(other_key, other, stopped=True)
+        if stream.turn_ended and not finalize:
+            stream.turn_ended = False  # the turn goes on after all
+            self._cancel_timer(key)
         if finalize:
             # Finalize frames never carry progress (Hermes composes only interim
             # frames). Answer text exists when the consumer holds some; without
             # a consumer the frame is taken as answer (fail safe: never lost).
+            text = _strip_cursor(text, view.cursor)
             is_answer = (view.has_answer or not view.found) and bool(text.strip())
             if not is_answer:
                 # Step-only turn or Hermes's placeholder: close the bubble and
                 # forget the stream, so later frames of this turn open afresh.
+                self._cancel_timer(key)
                 self._close_bubble(chat_id, stream)
                 self._step_streams.pop(key, None)
                 return True
-            result = await self._reply(chat_id, text, stream.reply_extras)
-            if not result.success:
-                return False  # bubble stays; Hermes delivers through send
-            stream.closed, stream.has_answer, stream.persisted_id = True, True, result.message_id
-            if stream.shown is not None:
-                # Reply first, then done, so the message is on screen before
-                # the bubble goes. A bubble never shown needs no closing.
-                self.client.send_reply_chunk(chat_id, stream.chunk_id, text, True)
+            # Held until the turn ends: a stopped turn's partial is finalized
+            # exactly like an answer, and only what follows tells them apart.
+            stream.has_answer, stream.final_text = True, text
+            stream.answer_raw = _undo_display_close(text)
+            self._show(chat_id, stream, text)
+            if stream.turn_ended:
+                self._arm(key, TURN_END_GRACE_S, stopped=True)
+            else:
+                self._arm(key, FINAL_HOLD_CAP_S, stopped=False)
             return True
         if not view.found:
             answer = text.lstrip("\n")
         elif view.has_progress and not view.has_answer:
-            self._show_step(chat_id, stream, text)
+            self._show_step(chat_id, stream, _strip_cursor(text, view.cursor))
             return True
         elif view.has_answer:
             answer = text
@@ -893,9 +1223,11 @@ class BurrowAdapter(BasePlatformAdapter):
             answer = answer.lstrip("\n")
         else:
             return True  # the seed frame, or nothing yet: no empty bubble
-        if answer.strip():
-            stream.has_answer = True
-            self._show(chat_id, stream, answer)
+        raw = _strip_cursor(answer, view.cursor)
+        if raw.strip():
+            stream.has_answer, stream.answer_raw = True, raw
+            close = _hermes_fence_closer()
+            self._show(chat_id, stream, close(raw) if close else raw)
         return True
 
     def _early_step(self, chat_id: str, content: Any) -> SendResult:
@@ -922,9 +1254,15 @@ class BurrowAdapter(BasePlatformAdapter):
     async def send(self, chat_id, content, reply_to=None, metadata=None) -> SendResult:
         if (problem := self._usable(chat_id)) is not None:
             return problem
-        if _called_from_progress_sender(sys._getframe(1)):
+        caller = sys._getframe(1)
+        if _called_from_progress_sender(caller):
             return self._early_step(chat_id, content)
         if (metadata or {}).get("expect_edits"):
+            # Hermes left the native lane mid-turn: it seals the native stream
+            # with a finalize, then re-sends the whole answer on this edit
+            # path. The native bubble ends without a row of its own.
+            for key, native in self._open_streams(chat_id):
+                self._retire(key, native)
             stream = _Stream(
                 chat_id=chat_id,
                 chunk_id=str(uuid.uuid4()),
@@ -936,6 +1274,13 @@ class BurrowAdapter(BasePlatformAdapter):
                 self._streams.popitem(last=False)
             self.client.send_reply_chunk(chat_id, stream.chunk_id, content, False)
             return SendResult(success=True, message_id=CHUNK_PREFIX + stream.chunk_id)
+        if isinstance(content, str):
+            final = _caller_named(caller, FINAL_SENDERS) or any(
+                s.turn_ended for _k, s in self._open_streams(chat_id)
+            )
+            handled = await self._plain_send(chat_id, content, reply_to, final=final)
+            if handled is not None:
+                return handled
         result = await self._reply(chat_id, content, _reply_extras(reply_to))
         if result.success:
             self._close_early_bubble(chat_id)
@@ -1004,6 +1349,12 @@ class BurrowAdapter(BasePlatformAdapter):
     async def stop_typing(self, chat_id: str) -> None:
         if self._usable(chat_id) is None:
             self.client.send_typing(chat_id, False)
+        if _caller_named(sys._getframe(1), {TURN_END_TYPING_STOPPER}):
+            # Hermes's turn is over (turn-end signal 3). Its final send, if any,
+            # follows within the grace; a stream still open then is settled.
+            for key, stream in self._open_streams(chat_id):
+                stream.turn_ended = True
+                self._arm(key, TURN_END_GRACE_S, stopped=True)
 
     # ── media ────────────────────────────────────────────────────────────
 

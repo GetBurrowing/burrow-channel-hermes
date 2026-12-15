@@ -652,9 +652,28 @@ those frames instead of posting it with `send`. Each frame becomes a
   step replaces it;
 - once answer text streams, the bubble shows only the answer, and no step is
   shown again in that answer;
-- the finalizing frame persists the answer as a `reply`, then sends done:true;
-  a turn with no answer text just gets done:true, and nothing is persisted;
+- the finalizing frame's answer is persisted as a `reply` once the turn has
+  ended (Hermes finalizes a stopped turn's partial exactly like an answer, so
+  only what follows tells them apart; at most a couple of seconds), then
+  done:true; a turn with no answer text just gets done:true, and nothing is
+  persisted;
 - a frame that arrives after the answer landed is dropped.
+
+A bubble never outlives its turn. The turn ends at the first of: a frame of a
+new turn in that chat, Hermes's final-response `send` to that chat, or
+Hermes's end-of-turn `stop_typing` plus a grace of 1.5 s.
+
+- Stopped mid-answer (the model connection dropped, an error): the half-answer
+  is posted once, as one message, with any open code fence closed by its own
+  marker and a last paragraph "_Stopped before finishing._". Hermes's own
+  error text follows as a separate message. A stopped turn with no answer text
+  only closes the bubble.
+- Disconnect: core keeps a participant's bubble after it leaves, so
+  `disconnect()` sends done:true for every open bubble while the socket is
+  still up (a finalized answer still waiting for its turn end is posted
+  first), and after a dropped socket rejoins, every bubble open before the
+  drop gets done:true. A half-answer that was streaming at the moment of a
+  disconnect is lost.
 
 The adapter tells a step from answer text by the state of Hermes's stream
 consumer that sends the frame (does it hold progress lines, does it hold
@@ -664,11 +683,15 @@ turn's stream has started (its progress queue) is recognised by the Hermes
 function that sends it, and is shown as a step too.
 
 This reads private Hermes internals (`GatewayStreamConsumer._tool_progress_lines`,
-`_accumulated`, `cfg.cursor`; the progress sender's name). Every Hermes pin
+`_accumulated`, `cfg.cursor`; the names of the progress sender, the
+final-response senders and `_hmwa_stop_typing_for_turn`; Hermes's
+`ensure_closed_code_fences`). Every Hermes pin
 bump re-runs the drift guards in `tests/test_native_stream.py`. If a Hermes
 release changes them, frames are treated as answer text (shown in the bubble,
 persisted only when the turn finalizes, never lost) and the adapter logs one
-warning per process naming what it could not read.
+warning per process naming what it could not read. A missing turn-end signal
+is warned about the same way: bubbles then close on the next message or turn,
+and a finished answer is posted at most 5 s after it finalized.
 
 Not built: history injection on first contact per space, and inbound
 attachments (`message.attachments`) are not passed to Hermes yet.

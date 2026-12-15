@@ -24,6 +24,8 @@ import pytest
 from stub_llm import Text, Tools
 from test_gateway_in_loop import _rig
 
+from hermes_burrow_channel.adapter import BurrowAdapter
+
 STREAMING = "streaming:\n  enabled: true\n"
 CONFIGS = {"default": "", "streaming": STREAMING}
 # Like a real model's latency: Hermes starts its stream consumer up to 50 ms
@@ -160,3 +162,29 @@ async def test_progress_never_persisted_without_model_latency(tmp_path, monkeypa
         assert replies == [ANSWER], (config, replies)
         assert not any(_is_step(r) for r in rig.replies())
         assert all(c["text"] for c in chunks if not c["done"])
+
+
+class CountingAdapter(BurrowAdapter):
+    """Records every frame Hermes hands to ``send_stream_frame``."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.native_frames: list[str] = []
+
+    async def send_stream_frame(self, text, **kwargs):
+        self.native_frames.append(text if isinstance(text, str) else "")
+        return await super().send_stream_frame(text, **kwargs)
+
+
+async def test_default_config_steps_come_through_the_native_lane(tmp_path, monkeypatch):
+    """Under Hermes's default config, with model latency, the steps reach
+    ``send_stream_frame``: the native lane, not the progress-queue catch in
+    ``send`` (``_send_progress_text``). The answer is still exactly one row."""
+    async for rig in _rig(
+        tmp_path, monkeypatch, adapter_cls=CountingAdapter, scripts=_scripts(tmp_path)
+    ):
+        rig.llm.LATENCY_S = 0.6
+        replies, _chunks = await _turn(rig, "please read the notes")
+        native_steps = [t for t in rig.adapter.native_frames if _is_step(t)]
+        assert native_steps, rig.adapter.native_frames
+        assert replies == [ANSWER], replies

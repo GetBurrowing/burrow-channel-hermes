@@ -9,12 +9,13 @@ Hermes internals the classification reads, on whichever Hermes tree
 HERMES_AGENT_SRC names.
 """
 
+import asyncio
 import inspect
 import logging
 from types import SimpleNamespace
 
 import pytest
-from conftest import FAST
+from conftest import FAST, hermes_function, hermes_turn_end
 from gateway.config import PlatformConfig
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 from test_adapter import hermes_env, settle  # noqa: F401 - hermes_env is an autouse fixture
@@ -76,6 +77,30 @@ async def live(server, monkeypatch):
 @pytest.fixture(autouse=True)
 def fresh_warning(monkeypatch):
     monkeypatch.setattr(adapter_mod, "_FALLBACK_WARNED", False)
+    monkeypatch.setattr(adapter_mod, "_SIGNAL_WARNED", set())
+
+
+@pytest.fixture(autouse=True)
+def short_grace(monkeypatch):
+    monkeypatch.setattr(adapter_mod, "TURN_END_GRACE_S", 0.05)
+
+
+async def turn_end(adapter, chat=CHAT):
+    await hermes_turn_end(adapter, chat)
+    await settle()
+
+
+async def final_send(adapter, text, chat=CHAT):
+    """Hermes's final-response delivery (``_send_final_text``)."""
+    send = hermes_function(
+        "gateway.platforms.base",
+        "async def _send_final_text(adapter, chat_id, text):\n"
+        "    return await adapter.send(chat_id, text)\n",
+        "_send_final_text",
+    )
+    result = await send(adapter, chat, text)
+    await settle()
+    return result
 
 
 def test_the_adapter_declares_the_native_lane():
@@ -156,6 +181,9 @@ async def test_finalize_with_answer_persists_first_then_done(live, server):
     c._accumulated = "Final answer.\nSecond line."
     assert await frame(c, live, "Final answer.\nSecond line.", finalize=True) is True
     await settle()
+    # Held until the turn ends: only then is it known not to be a stopped half.
+    assert replies(server) == []
+    await turn_end(live)
     assert replies(server) == ["Final answer.\nSecond line."]
     order = [f[3] for _, f in server.frames if f[3] in ("reply", "reply_chunk")]
     assert order[-2:] == ["reply", "reply_chunk"]
@@ -167,8 +195,9 @@ async def test_frames_after_the_answer_landed_are_dropped(live, server):
     c = consumer([], "Answer.")
     await frame(c, live, "Answer." + CURSOR)
     await frame(c, live, "Answer.", finalize=True)
-    await settle()
+    await turn_end(live)
     before = (list(chunks(server)), list(replies(server)))
+    assert before[1] == ["Answer."]
     c._tool_progress_lines.append("📖 Reading late.txt")
     assert await frame(c, live, "Answer." + FRAME_PROGRESS_SEPARATOR + "📖 late") is True
     assert await frame(c, live, "Answer.", finalize=True) is True
@@ -268,7 +297,7 @@ async def test_an_early_progress_send_is_a_step_and_the_stream_adopts_it(live, s
     c._tool_progress_lines.clear()
     c._accumulated = "Answer."
     await frame(c, live, "Answer.", finalize=True)
-    await settle()
+    await turn_end(live)
     assert {g["chunk_id"] for g in chunks(server)} == {early["chunk_id"]}
     assert chunks(server)[-1]["done"] is True
     assert replies(server) == ["Answer."]
@@ -301,6 +330,191 @@ async def test_an_approval_confirmation_still_persists(live, server):
     )
     await settle()
     assert replies(server) == ["Approved. Continuing."]
+
+
+# ── turn end: stopped half-answers and orphaned bubbles (stage 2) ────────
+
+FENCED_PARTIAL = "Here is the start.\n\n```python\ndef f():\n    return 1\n"
+
+
+async def stream_partial(adapter, partial=FENCED_PARTIAL, turn="turn-1"):
+    """Answer text streamed as Hermes shows it: cursor, then its display
+    fence close."""
+    from gateway.stream_consumer_fences import ensure_closed_code_fences
+
+    c = consumer([], partial)
+    await frame(c, adapter, ensure_closed_code_fences(partial + CURSOR), turn=turn)
+    await settle()
+    return c
+
+
+async def test_the_cursor_is_stripped_before_hermess_display_fence_close(live, server):
+    await stream_partial(live)
+    (shown,) = chunks(server)
+    assert CURSOR.strip() not in shown["text"]
+    assert shown["text"] == FENCED_PARTIAL.rstrip("\n") + "\n```"
+
+
+async def test_a_held_final_posts_at_the_cap_without_any_turn_end(live, server, monkeypatch):
+    monkeypatch.setattr(adapter_mod, "FINAL_HOLD_CAP_S", 0.1)
+    c = consumer([], "Answer.")
+    await frame(c, live, "Answer.", finalize=True)
+    await settle()
+    assert replies(server) == []
+    await asyncio.sleep(0.3)
+    await settle()
+    assert replies(server) == ["Answer."] and chunks(server)[-1]["done"] is True
+
+
+async def test_a_stopped_turn_posts_the_half_answer_with_the_note(live, server):
+    await stream_partial(live)
+    await turn_end(live)
+    (row,) = replies(server)
+    assert row == (
+        "Here is the start.\n\n```python\ndef f():\n    return 1\n```\n\n"
+        "_Stopped before finishing._"
+    )
+    assert chunks(server)[-1]["done"] is True
+
+
+async def test_a_stopped_turn_with_no_answer_only_closes_the_bubble(live, server):
+    c = consumer(["📖 Reading a.txt"])
+    await frame(c, live, "📖 Reading a.txt" + CURSOR)
+    await turn_end(live)
+    assert replies(server) == []
+    opened, closed = chunks(server)
+    assert closed["done"] is True and closed["chunk_id"] == opened["chunk_id"]
+
+
+async def test_a_stop_typing_from_elsewhere_is_not_a_turn_end(live, server):
+    await stream_partial(live)
+    await live.stop_typing(CHAT)
+    await asyncio.sleep(adapter_mod.TURN_END_GRACE_S + 0.1)
+    await settle()
+    assert replies(server) == [] and not any(g["done"] for g in chunks(server))
+
+
+async def test_a_frame_after_the_turn_end_keeps_the_stream_going(live, server):
+    c = await stream_partial(live, "Part one")
+    stop = asyncio.ensure_future(turn_end(live))
+    await asyncio.sleep(0)
+    c._accumulated = "Part one, part two"
+    await frame(c, live, "Part one, part two" + CURSOR)
+    await stop
+    assert replies(server) == []
+    assert chunks(server)[-1] == {**chunks(server)[-1], "text": "Part one, part two"}
+
+
+async def test_hermess_fallback_final_repeating_the_answer_is_one_row(live, server):
+    c = consumer([], "The whole answer.")
+    await frame(c, live, "The whole answer." + CURSOR)
+    await frame(c, live, "The whole answer.", finalize=True)
+    await final_send(live, "The whole answer.")
+    await turn_end(live)
+    assert replies(server) == ["The whole answer."]
+    assert chunks(server)[-1]["done"] is True
+
+
+async def test_a_full_final_after_native_failed_is_one_row_without_note(live, server):
+    await stream_partial(live, "The whole answer begins")
+    await final_send(live, "The whole answer begins, and ends here.")
+    await turn_end(live)
+    assert replies(server) == ["The whole answer begins, and ends here."]
+    assert chunks(server)[-1]["done"] is True
+
+
+async def test_hermess_error_final_after_a_sealed_partial_splits_with_the_note(live, server):
+    from gateway.stream_consumer_fences import ensure_closed_code_fences
+
+    c = await stream_partial(live)
+    sealed = ensure_closed_code_fences(FENCED_PARTIAL.rstrip())
+    await frame(c, live, sealed, finalize=True)
+    await final_send(live, FENCED_PARTIAL.rstrip() + "\n\nThe model provider refused the request.")
+    await turn_end(live)
+    assert replies(server) == [
+        "Here is the start.\n\n```python\ndef f():\n    return 1\n```\n\n"
+        "_Stopped before finishing._",
+        "The model provider refused the request.",
+    ]
+    assert chunks(server)[-1]["done"] is True
+
+
+async def test_an_unrelated_final_stops_the_open_answer_first(live, server):
+    await stream_partial(live, "A half answer")
+    await final_send(live, "Something went wrong.")
+    assert replies(server) == [
+        "A half answer\n\n_Stopped before finishing._",
+        "Something went wrong.",
+    ]
+
+
+async def test_a_repeat_of_an_answer_already_posted_is_not_posted_again(live, server):
+    c = consumer([], "Answer.")
+    await frame(c, live, "Answer.", finalize=True)
+    await turn_end(live)
+    result = await final_send(live, "Answer.")
+    assert result.success and replies(server) == ["Answer."]
+
+
+async def test_a_new_turn_ends_the_previous_stream(live, server):
+    await stream_partial(live, "First turn, half", turn="turn-1")
+    c2 = consumer(["📖 Reading b.txt"])
+    await frame(c2, live, "📖 Reading b.txt" + CURSOR, turn="turn-2")
+    await settle()
+    assert replies(server) == ["First turn, half\n\n_Stopped before finishing._"]
+    first = chunks(server)[0]["chunk_id"]
+    assert any(g["chunk_id"] == first and g["done"] for g in chunks(server))
+
+
+async def test_disconnect_closes_every_open_bubble_and_posts_a_held_answer(server, monkeypatch):
+    monkeypatch.setenv("SUITE_URL", server.url)
+    adapter = adapter_mod.BurrowAdapter(
+        PlatformConfig(enabled=True, extra={"url": server.url, **FAST})
+    )
+    assert await adapter.connect() is True
+    await frame(consumer(["📖 Reading a.txt"]), adapter, "📖 Reading a.txt", chat="sp-1")
+    held = consumer([], "Held answer.")
+    await frame(held, adapter, "Held answer.", finalize=True, chat="sp-2")
+    await settle()
+    await adapter.disconnect()
+    assert replies(server) == ["Held answer."]
+    done = {g["space_id"] for g in chunks(server) if g["done"]}
+    assert done == {"sp-1", "sp-2"}
+
+
+async def test_a_bubble_open_at_a_socket_drop_is_closed_after_the_rejoin(live, server):
+    c = consumer(["📖 Reading a.txt"])
+    await frame(c, live, "📖 Reading a.txt" + CURSOR)
+    await settle()
+    (opened,) = chunks(server)
+    await server.close_current()
+    await server.wait_for(lambda: len(server.events("phx_join")) >= 2, timeout=3)
+    await server.wait_for(
+        lambda: any(f[4]["done"] for i, f in server.events("reply_chunk") if i == 1), timeout=3
+    )
+    closed = [f[4] for i, f in server.events("reply_chunk") if i == 1][0]
+    assert closed["chunk_id"] == opened["chunk_id"] and closed["done"] is True
+    # The turn goes on in a fresh bubble.
+    c._tool_progress_lines.append("📖 Reading b.txt")
+    await frame(c, live, "📖 Reading a.txt\n📖 Reading b.txt" + CURSOR)
+    await settle()
+    assert chunks(server)[-1]["chunk_id"] != opened["chunk_id"]
+
+
+async def test_a_missing_turn_end_signal_warns_once_by_name(server, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(
+        adapter_mod, "_missing_turn_end_signals", lambda: ["GatewayRunner.some_signal"]
+    )
+    monkeypatch.setenv("SUITE_URL", server.url)
+    for _ in range(2):
+        adapter = adapter_mod.BurrowAdapter(
+            PlatformConfig(enabled=True, extra={"url": server.url, **FAST})
+        )
+        assert await adapter.connect() is True
+        await adapter.disconnect()
+    warnings = [r for r in caplog.records if "GatewayRunner.some_signal" in r.message]
+    assert len(warnings) == 1
 
 
 # ── drift guards: the private Hermes internals the classification reads ──
@@ -362,3 +576,20 @@ def test_drift_approval_confirmation_on_a_native_adapter_is_a_plain_send():
 
     src = inspect.getsource(GatewaySlashCommandsMixin._deliver_approval_confirmation)
     assert "SUPPORTS_NATIVE_STREAMING" in src and "adapter.send(" in src
+
+
+def test_drift_turn_end_signals_exist_in_hermes():
+    assert adapter_mod._missing_turn_end_signals() == []
+    from gateway.platforms import base
+
+    # The final-send functions are on the call path of a final delivery.
+    assert any(hasattr(base.BasePlatformAdapter, n) for n in adapter_mod.FINAL_SENDERS)
+    assert adapter_mod._hermes_fence_closer() is not None
+
+
+def test_drift_hermess_fence_close_is_undone_exactly():
+    from gateway.stream_consumer_fences import ensure_closed_code_fences
+
+    for raw in (FENCED_PARTIAL, "a ````\nx\n", "plain answer", "x `inline"):
+        shown = ensure_closed_code_fences(raw + CURSOR)
+        assert adapter_mod._strip_cursor(shown, CURSOR).rstrip() == raw.rstrip(), raw

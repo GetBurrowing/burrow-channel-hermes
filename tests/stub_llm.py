@@ -11,11 +11,16 @@ whose last user message contains ``marker``. Step i answers the request that
 carries i tool results after that user message: ``Tools([(name, args), ..])``
 asks for those tool calls, ``Text(s)`` answers with ``s`` (streamed in a few
 deltas when the request streams). Past the end, the last step repeats.
+``Cut(s)`` streams ``s`` in a few deltas and then resets the connection with no
+finish chunk, as a dropped model connection does; every later request for that
+marker (Hermes's retries) is refused with HTTP 400, so Hermes gives up.
 """
 
 from __future__ import annotations
 
 import json
+import socket
+import struct
 import threading
 import time
 from dataclasses import dataclass
@@ -33,7 +38,12 @@ class Tools:
     calls: list[tuple[str, dict[str, Any]]]
 
 
-Step = Text | Tools
+@dataclass(frozen=True)
+class Cut:
+    text: str
+
+
+Step = Text | Tools | Cut
 
 
 def _split(text: str, parts: int = 3) -> list[str]:
@@ -53,6 +63,8 @@ class StubLLM:
         self.models = list(models)
         self.scripts: dict[str, list[Step]] = dict(scripts or {})
         self.requests: list[dict[str, Any]] = []
+        # Markers whose Cut step already dropped a connection.
+        self.cut_markers: set[str | None] = set()
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -101,7 +113,16 @@ class StubLLM:
                 with stub._lock:
                     stub.requests.append(body)
                     n = len(stub.requests)
+                if "tools" in body and stub._owning_marker(body) in stub.cut_markers:
+                    # A retry or continuation of a turn whose stream was cut.
+                    self._json(400, {"error": {"message": "stub: refused after a cut"}})
+                    return
                 step = stub._scripted(body, n) if "tools" in body else None
+                if isinstance(step, Cut):
+                    with stub._lock:
+                        stub.cut_markers.add(stub._owning_marker(body))
+                    self._stream_cut(body.get("model") or "", step.text)
+                    return
                 if step is not None and stub.LATENCY_S:
                     time.sleep(stub.LATENCY_S)
                 text = f"stub reply {n}"
@@ -147,6 +168,32 @@ class StubLLM:
                 self._sse({**base, "choices": [], "usage": usage})
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
+
+            def _stream_cut(self, model: str, text: str) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                base = {
+                    "id": "chatcmpl-stub",
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": model,
+                }
+                for i, part in enumerate(_split(text, 3)):
+                    if i:
+                        time.sleep(stub.DELTA_GAP_S)
+                    delta = {"role": "assistant", "content": part}
+                    self._sse(
+                        {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                    )
+                time.sleep(stub.DELTA_GAP_S)
+                # A reset, not a clean close: no finish chunk, no [DONE].
+                self.connection.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
+                self.connection.close()
+                self.close_connection = True
 
             def _stream(self, model: str, text: str, parts: int = 1) -> None:
                 self.send_response(200)
@@ -194,6 +241,18 @@ class StubLLM:
     def base_url(self) -> str:
         assert self._server is not None
         return f"http://127.0.0.1:{self._server.server_address[1]}/v1"
+
+    def _owning_marker(self, body: dict[str, Any]) -> str | None:
+        """The script marker of the latest user message that names one. Hermes's
+        continuation prompt after a cut stream is a user message with no marker,
+        so it still belongs to the cut turn."""
+        users = [m for m in body.get("messages") or [] if m.get("role") == "user"]
+        for message in reversed(users):
+            text = _text(message.get("content"))
+            for marker in self.scripts:
+                if marker in text:
+                    return marker
+        return None
 
     def _scripted(self, body: dict[str, Any], n: int) -> Step | None:
         """The scripted step for this agent request, or None (canned reply)."""

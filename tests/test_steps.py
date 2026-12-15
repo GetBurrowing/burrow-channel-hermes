@@ -2,7 +2,13 @@
 
 import pytest
 
-from hermes_burrow_channel.steps import MAX_LINE, step_line
+from hermes_burrow_channel.steps import (
+    MAX_LINE,
+    STOPPED_NOTE,
+    close_open_fence,
+    step_line,
+    stopped_message,
+)
 
 
 def test_hermes_words_and_emoji_are_kept():
@@ -63,3 +69,37 @@ def test_long_token_cut_happens_before_the_line_cap():
     out = step_line(raw)
     assert out == "📝 " + "p" * 29 + "…"
     assert "\n" not in out and len(out) <= MAX_LINE
+
+
+# ── stopped half-answers (stage 2) ───────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("partial", "closer"),
+    [
+        ("Intro\n\n```python\ndef f():\n    return 1", "```"),
+        ("Intro\n\n~~~\nsome text", "~~~"),
+        ("Intro\n\n````md\n```\ninner fence\n```\nstill open", "````"),
+        ("Intro\n\n~~~~~\nx\n~~~\ny", "~~~~~"),
+    ],
+)
+def test_an_open_fence_is_closed_with_its_own_marker(partial, closer):
+    out = stopped_message(partial)
+    body, note = out.rsplit("\n\n", 1)
+    assert note == STOPPED_NOTE
+    assert body == partial + "\n" + closer
+
+
+def test_a_closed_fence_gets_no_extra_closer():
+    partial = "Intro\n```\ncode\n```\nAfter the block"
+    assert stopped_message(partial) == partial + "\n\n" + STOPPED_NOTE
+
+
+def test_a_shorter_or_other_marker_does_not_close():
+    assert close_open_fence("````\nx\n```") == "````\nx\n```\n````"
+    assert close_open_fence("```\nx\n~~~") == "```\nx\n~~~\n```"
+    assert close_open_fence("```\nx\n``` trailing") == "```\nx\n``` trailing\n```"
+
+
+def test_inline_triple_backticks_are_not_a_fence():
+    assert close_open_fence("use ```x``` here") == "use ```x``` here"

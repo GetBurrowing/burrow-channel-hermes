@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sys
 
@@ -36,3 +37,26 @@ def make_config(url: str, token: str = "tok-plain-01a0d6c5", **overrides) -> Bur
 async def server():
     async with FakePhoenix() as fake:
         yield fake
+
+
+def hermes_function(module: str, source: str, name: str):
+    """A function with Hermes's name, in a ``gateway.`` module namespace, so
+    the adapter's caller walk sees it exactly as it sees Hermes's own."""
+    ns = {"__name__": module}
+    exec(source, ns)
+    return ns[name]
+
+
+async def hermes_turn_end(adapter, chat_id: str) -> None:
+    """Hermes's end-of-turn stop_typing (``_hmwa_stop_typing_for_turn``, both
+    pinned trees), then past the adapter's turn-end grace."""
+    from hermes_burrow_channel import adapter as adapter_mod
+
+    stop = hermes_function(
+        "gateway.run_turn",
+        "async def _hmwa_stop_typing_for_turn(adapter, chat_id):\n"
+        "    await adapter.stop_typing(chat_id)\n",
+        "_hmwa_stop_typing_for_turn",
+    )
+    await stop(adapter, chat_id)
+    await asyncio.sleep(adapter_mod.TURN_END_GRACE_S + 0.1)
