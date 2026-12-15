@@ -35,6 +35,35 @@ arrives even when the text is unchanged, so the stream always persists);
 ``prefers_fresh_final_streaming`` returns False (never "send a fresh final and
 delete the preview", which Burrow cannot delete); a finalized handle is
 idempotent for the same text and refuses different text.
+
+Tool steps (the native lane): the adapter declares ``SUPPORTS_NATIVE_STREAMING``
+and a truthy ``supports_native_streaming``, so Hermes sends every frame of a
+turn through ``send_stream_frame`` (gateway/stream_consumer_transport.py
+``_resolve_native_streaming``) and routes tool progress into those frames
+(``_progress_emit`` -> ``GatewayStreamConsumer.on_tool_progress``) instead of
+``send``. A frame is ONE string: answer text and progress lines joined by
+"\n\n---\n" (``_compose_frame_content``), or the progress lines alone when no
+answer exists yet. The text cannot tell those apart, so the adapter never
+looks at wording: it reads the calling consumer's own state (are there
+progress lines, is there answer text) and shows the text Hermes gave it.
+
+- No answer yet, progress present: ONE step line (``steps.step_line`` of the
+  last line) on the turn's ``reply_chunk``. The next step replaces it.
+- Answer text present: the answer only. Once a stream has shown answer text it
+  never shows a step again (steps and answer never share a bubble).
+- Finalize with answer text: persisted as a ``reply`` first, then done:true.
+- Finalize with no answer (a step-only turn, or Hermes's placeholder): done:true
+  only, nothing persisted, and True is returned. Measured on both pinned
+  Hermes trees: returning False there makes Hermes post the placeholder
+  through ``send`` as a message, and returning True still lets Hermes send the
+  real answer through ``send`` (its recorded payload does not match the answer).
+- Any frame after a persisted answer for the same turn is dropped.
+
+Classification depends on PRIVATE Hermes internals (``_tool_progress_lines``,
+``_accumulated``, ``cfg.cursor``), so every Hermes pin bump re-runs the drift
+guards in tests/test_native_stream.py. When they are missing the frame is
+treated as answer text (persisted only at finalize, never lost) and a warning
+is logged once per process.
 """
 
 from __future__ import annotations
@@ -45,6 +74,7 @@ import logging
 import mimetypes
 import os
 import re
+import sys
 import time
 import uuid
 from collections import OrderedDict
@@ -83,6 +113,7 @@ from .config import (
 from .envelope import frame_trusted, wrap_untrusted
 from .inbound import Attention, parse_attention
 from .redact import RedactingLogger
+from .steps import step_line
 
 logger = logging.getLogger(__name__)
 
@@ -281,6 +312,107 @@ class _Stream:
     reply_extras: dict[str, str] | None = None
 
 
+@dataclass
+class _StepStream:
+    """One native stream (chat, Hermes turn) shown as a ``reply_chunk`` bubble."""
+
+    chunk_id: str
+    has_answer: bool = False
+    closed: bool = False
+    persisted_id: str | None = None
+    reply_extras: dict[str, str] | None = None
+    # The text the bubble shows now; None until something was sent.
+    shown: str | None = None
+
+
+# How Hermes joins answer text and progress lines in one native frame
+# (gateway/stream_consumer.py ``_compose_frame_content``, both pinned trees).
+FRAME_PROGRESS_SEPARATOR = "\n\n---\n"
+# How far up the stack send_stream_frame looks for its GatewayStreamConsumer.
+# The consumer calls it from _send_frame / _try_seed_frame, at most a couple of
+# frames up (the staticmethod _try_frame sits between).
+CONSUMER_SEARCH_DEPTH = 8
+# The Hermes functions whose ``send`` is a tool-progress line on the fallback
+# progress queue (fdec: gateway/run_turn_runner.py, 1.0: run_turn_progress.py).
+PROGRESS_SENDERS = frozenset({"_send_progress_text"})
+
+_FALLBACK_WARNED = False
+
+
+@dataclass(frozen=True)
+class _FrameView:
+    """What the calling stream consumer says about a frame: booleans only."""
+
+    found: bool
+    has_progress: bool = False
+    has_answer: bool = False
+    cursor: str = ""
+    missing: str | None = None
+
+
+def _stream_consumer_class() -> type | None:
+    try:
+        from gateway.stream_consumer import GatewayStreamConsumer
+    except Exception:  # noqa: BLE001 - a Hermes without it has no native lane
+        return None
+    return GatewayStreamConsumer
+
+
+def _consumer_view(start: Any) -> _FrameView:
+    """Read the GatewayStreamConsumer that is sending this frame, from the call
+    stack starting at ``start``. Only its booleans and its cursor are read;
+    the text shown always comes from the frame itself (on Hermes 1.0 the
+    frame's progress part has been redacted for egress and the raw list has
+    not)."""
+    cls = _stream_consumer_class()
+    frame = start
+    consumer = None
+    for _ in range(CONSUMER_SEARCH_DEPTH):
+        if frame is None:
+            break
+        candidate = frame.f_locals.get("self")
+        if cls is not None and isinstance(candidate, cls):
+            consumer = candidate
+            break
+        frame = frame.f_back
+    if consumer is None:
+        return _FrameView(found=False, missing="stream consumer not found on the call stack")
+    try:
+        lines = consumer._tool_progress_lines
+    except AttributeError:
+        return _FrameView(found=False, missing="stream consumer has no _tool_progress_lines")
+    try:
+        accumulated = consumer._accumulated
+    except AttributeError:
+        return _FrameView(found=False, missing="stream consumer has no _accumulated")
+    cursor = getattr(getattr(consumer, "cfg", None), "cursor", None)
+    if not isinstance(cursor, str):
+        return _FrameView(found=False, missing="stream consumer has no cfg.cursor")
+    return _FrameView(
+        found=True, has_progress=bool(lines), has_answer=bool(accumulated), cursor=cursor
+    )
+
+
+def _called_from_progress_sender(start: Any) -> bool:
+    """True when this ``send`` comes from Hermes's progress-queue sender, read
+    from the caller's code name and module, never from the text."""
+    frame = start
+    for _ in range(CONSUMER_SEARCH_DEPTH):
+        if frame is None:
+            return False
+        if frame.f_code.co_name in PROGRESS_SENDERS and str(
+            frame.f_globals.get("__name__", "")
+        ).startswith("gateway."):
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _last_line(text: str) -> str:
+    lines = text.splitlines()
+    return lines[-1] if lines else ""
+
+
 # A Burrow message id is a canonical UUID. Hermes passes ``reply_to`` from the
 # inbound event's ``message_id``, but it can also carry this adapter's own
 # ``chunk:<id>`` handles or another platform's ids, which are never forwarded.
@@ -327,6 +459,9 @@ class BurrowAdapter(BasePlatformAdapter):
 
     supports_code_blocks = True
     REQUIRES_EDIT_FINALIZE = True
+    # Hermes's native lane: every frame through send_stream_frame, tool
+    # progress included (see the module docstring, "Tool steps").
+    SUPPORTS_NATIVE_STREAMING = True
 
     def __init__(self, config, **kwargs):
         super().__init__(config=config, platform=Platform(PLATFORM_NAME))
@@ -360,6 +495,10 @@ class BurrowAdapter(BasePlatformAdapter):
         }
         self._sent_ids: OrderedDict[str, None] = OrderedDict()
         self._streams: OrderedDict[str, _Stream] = OrderedDict()
+        # (chat_id, Hermes turn_id) -> the native stream's bubble. turn_id None
+        # holds steps that reached ``send`` before the turn's native stream
+        # started (Hermes's progress queue); the stream adopts that bubble.
+        self._step_streams: OrderedDict[tuple[str, Any], _StepStream] = OrderedDict()
         self._spaces: dict[str, dict[str, Any]] = {}
         # chat_id -> the slash confirm this adapter rendered there and is
         # still waiting on (send_slash_confirm). One per chat: a newer prompt
@@ -646,9 +785,145 @@ class BurrowAdapter(BasePlatformAdapter):
         self._remember_sent(message_id)
         return SendResult(success=True, message_id=message_id, raw_response=response)
 
+    # ── native lane: tool steps ──────────────────────────────────────────
+
+    def supports_native_streaming(self, chat_type=None, metadata=None) -> bool:
+        return True
+
+    def _warn_fallback(self, missing: str) -> None:
+        """Once per process: the frame was taken as answer text because the
+        consumer state could not be read. Names the missing piece, never text."""
+        global _FALLBACK_WARNED
+        if _FALLBACK_WARNED:
+            return
+        _FALLBACK_WARNED = True
+        self._log.warning(
+            "Burrow: could not read Hermes's stream state (%s); native frames are "
+            "treated as answer text, so tool steps may show as answer text until "
+            "the plugin supports this Hermes",
+            missing,
+        )
+
+    def _step_stream(self, chat_id: str, turn_id: Any, reply_to: Any) -> _StepStream:
+        key = (chat_id, turn_id)
+        stream = self._step_streams.get(key)
+        if stream is not None:
+            return stream
+        early = self._step_streams.pop((chat_id, None), None) if turn_id is not None else None
+        if early is not None and not early.closed and not early.has_answer:
+            stream = early
+            stream.reply_extras = _reply_extras(reply_to)
+        else:
+            stream = _StepStream(chunk_id=str(uuid.uuid4()), reply_extras=_reply_extras(reply_to))
+        self._step_streams[key] = stream
+        while len(self._step_streams) > STREAM_CAPACITY:
+            self._step_streams.popitem(last=False)
+        return stream
+
+    def _show(self, chat_id: str, stream: _StepStream, text: str) -> None:
+        if text != stream.shown:
+            self.client.send_reply_chunk(chat_id, stream.chunk_id, text, False)
+            stream.shown = text
+
+    def _show_step(self, chat_id: str, stream: _StepStream, raw: str) -> None:
+        """One step line replaces the bubble, unless answer text was shown."""
+        if stream.has_answer or stream.closed:
+            return
+        line = step_line(_last_line(raw))
+        if line is not None:
+            self._show(chat_id, stream, line)
+
+    def _close_bubble(self, chat_id: str, stream: _StepStream) -> None:
+        if stream.shown is not None:
+            self.client.send_reply_chunk(chat_id, stream.chunk_id, stream.shown, True)
+
+    async def send_stream_frame(
+        self, text, *, finalize=False, chat_id=None, reply_to=None, turn_id=None, **_kw
+    ) -> bool:
+        """One native frame from Hermes's stream consumer. Returns True when
+        handled; False only when a finalize could not be persisted, so Hermes
+        falls back to its own send path."""
+        # Before the first await: the consumer's state as of this frame.
+        view = _consumer_view(sys._getframe(1))
+        if not view.found:
+            self._warn_fallback(view.missing or "unknown")
+        text = text if isinstance(text, str) else ""
+        if (problem := self._usable(chat_id)) is not None:
+            return not finalize if problem.error_kind == "transient" else False
+        key = (chat_id, turn_id)
+        stream = self._step_streams.get(key)
+        if stream is not None and stream.closed:
+            return True  # a late frame after the answer landed (S4+): dropped
+        if stream is None:
+            stream = self._step_stream(chat_id, turn_id, reply_to)
+        if view.cursor and text.endswith(view.cursor):
+            text = text[: -len(view.cursor)]
+        if finalize:
+            # Finalize frames never carry progress (Hermes composes only interim
+            # frames). Answer text exists when the consumer holds some; without
+            # a consumer the frame is taken as answer (fail safe: never lost).
+            is_answer = (view.has_answer or not view.found) and bool(text.strip())
+            if not is_answer:
+                # Step-only turn or Hermes's placeholder: close the bubble and
+                # forget the stream, so later frames of this turn open afresh.
+                self._close_bubble(chat_id, stream)
+                self._step_streams.pop(key, None)
+                return True
+            result = await self._reply(chat_id, text, stream.reply_extras)
+            if not result.success:
+                return False  # bubble stays; Hermes delivers through send
+            stream.closed, stream.has_answer, stream.persisted_id = True, True, result.message_id
+            if stream.shown is not None:
+                # Reply first, then done, so the message is on screen before
+                # the bubble goes. A bubble never shown needs no closing.
+                self.client.send_reply_chunk(chat_id, stream.chunk_id, text, True)
+            return True
+        if not view.found:
+            answer = text.lstrip("\n")
+        elif view.has_progress and not view.has_answer:
+            self._show_step(chat_id, stream, text)
+            return True
+        elif view.has_answer:
+            answer = text
+            if view.has_progress:
+                # Progress after answer text (text -> tool): the suffix after the
+                # last separator is progress, and is never shown with an answer.
+                cut = text.rfind(FRAME_PROGRESS_SEPARATOR)
+                answer = text[:cut] if cut >= 0 else ""
+            answer = answer.lstrip("\n")
+        else:
+            return True  # the seed frame, or nothing yet: no empty bubble
+        if answer.strip():
+            stream.has_answer = True
+            self._show(chat_id, stream, answer)
+        return True
+
+    def _early_step(self, chat_id: str, content: Any) -> SendResult:
+        """A progress line Hermes sent through ``send`` (its progress queue,
+        used before the turn's native stream had started): a step in the
+        chat's open bubble, never a persisted message."""
+        stream = None
+        for (cid, _turn), candidate in reversed(self._step_streams.items()):
+            if cid == chat_id and not candidate.closed:
+                stream = candidate
+                break
+        if stream is None:
+            stream = self._step_stream(chat_id, None, None)
+        self._show_step(chat_id, stream, content if isinstance(content, str) else "")
+        return SendResult(success=True, message_id=None)
+
+    def _close_early_bubble(self, chat_id: str) -> None:
+        """A real message landed in this chat: an early step bubble that no
+        native stream adopted is closed."""
+        early = self._step_streams.pop((chat_id, None), None)
+        if early is not None:
+            self._close_bubble(chat_id, early)
+
     async def send(self, chat_id, content, reply_to=None, metadata=None) -> SendResult:
         if (problem := self._usable(chat_id)) is not None:
             return problem
+        if _called_from_progress_sender(sys._getframe(1)):
+            return self._early_step(chat_id, content)
         if (metadata or {}).get("expect_edits"):
             stream = _Stream(
                 chat_id=chat_id,
@@ -661,7 +936,10 @@ class BurrowAdapter(BasePlatformAdapter):
                 self._streams.popitem(last=False)
             self.client.send_reply_chunk(chat_id, stream.chunk_id, content, False)
             return SendResult(success=True, message_id=CHUNK_PREFIX + stream.chunk_id)
-        return await self._reply(chat_id, content, _reply_extras(reply_to))
+        result = await self._reply(chat_id, content, _reply_extras(reply_to))
+        if result.success:
+            self._close_early_bubble(chat_id)
+        return result
 
     async def edit_message(
         self, chat_id, message_id, content, *, finalize: bool = False, **_kwargs

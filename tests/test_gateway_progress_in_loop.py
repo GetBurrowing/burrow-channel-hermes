@@ -1,0 +1,162 @@
+"""Tool progress as temporary steps, with Hermes's REAL GatewayRunner in the loop.
+
+Same rig as tests/test_gateway_in_loop.py (FakePhoenix as core, StubLLM as the
+model, the real agent loop). StubLLM scripts turns that call Hermes's built-in
+``read_file`` (no approval, no network) on two temp files, then answer. Two
+configs: Hermes's default (no streaming key) and ``streaming.enabled: true``
+written into the TEST home's config.yaml before the runner starts.
+
+What is shown, on each pinned Hermes and each config:
+
+- the steps reach core only as ``reply_chunk`` frames, one line each, the
+  second replacing the first on the same chunk_id, and that chunk ends with
+  done:true;
+- the only persisted reply is the answer, whole: no step text is ever a
+  ``reply``;
+- streamed answer frames are uncut prefixes of the answer;
+- answers that start with the emoji Hermes uses for progress are persisted in
+  full, exactly once, unmodified.
+"""
+
+from __future__ import annotations
+
+import pytest
+from stub_llm import Text, Tools
+from test_gateway_in_loop import _rig
+
+STREAMING = "streaming:\n  enabled: true\n"
+CONFIGS = {"default": "", "streaming": STREAMING}
+# Like a real model's latency: Hermes starts its stream consumer up to 50 ms
+# after the turn starts, and an instant tool call can race it.
+LATENCY_S = 0.5
+
+ANSWER = (
+    "The two files say alpha and beta, which is what the notes were meant to hold.\n"
+    "Second line of the answer.\n"
+    "Third."
+)
+EMOJI_ANSWERS = {
+    "emoji-books": (
+        "📚 Reading list:\n"
+        "- The Pragmatic Programmer\n"
+        "- Structure and Interpretation of Computer Programs\n"
+        "- Designing Data-Intensive Applications"
+    ),
+    "emoji-memo": "📝 skill_manage is not something I ran; here is a note about it instead.",
+    "emoji-laptop": "💻 terminal: npm test is the command you asked about, and it passes.",
+    "emoji-cross": (
+        "❌ Background task failed — `x` is how such a notice reads, but this is my answer."
+    ),
+}
+
+
+def _scripts(tmp_path) -> dict:
+    one = tmp_path / "notes-one.txt"
+    one.write_text("alpha\n")
+    two = tmp_path / "notes-two.txt"
+    two.write_text("beta\n")
+    scripts = {
+        "please read the notes": [
+            Tools([("read_file", {"path": str(one)})]),
+            Tools([("read_file", {"path": str(two)})]),
+            Text(ANSWER),
+        ]
+    }
+    scripts.update({marker: [Text(answer)] for marker, answer in EMOJI_ANSWERS.items()})
+    return scripts
+
+
+@pytest.fixture(params=sorted(CONFIGS))
+async def prig(request, tmp_path, monkeypatch):
+    async for r in _rig(
+        tmp_path, monkeypatch, extra_yaml=CONFIGS[request.param], scripts=_scripts(tmp_path)
+    ):
+        r.llm.LATENCY_S = LATENCY_S
+        r.config_name = request.param
+        yield r
+
+
+@pytest.fixture
+async def streaming_rig(tmp_path, monkeypatch):
+    async for r in _rig(tmp_path, monkeypatch, extra_yaml=STREAMING, scripts=_scripts(tmp_path)):
+        r.llm.LATENCY_S = LATENCY_S
+        yield r
+
+
+def _is_step(text: str) -> bool:
+    return "notes-one.txt" in text or "notes-two.txt" in text
+
+
+async def _turn(rig, text: str) -> tuple[list[str], list[dict]]:
+    chunks_before = len(rig.chunks())
+    replies = await rig.say(text)
+    return replies, rig.chunks()[chunks_before:]
+
+
+def _steps(chunks: list[dict]) -> list[dict]:
+    return [c for c in chunks if not c["done"] and _is_step(c["text"])]
+
+
+async def test_progress_never_persisted(prig):
+    replies, chunks = await _turn(prig, "please read the notes")
+    assert replies == [ANSWER], (prig.config_name, replies)
+    assert not any(_is_step(r) for r in prig.replies())
+    steps = _steps(chunks)
+    assert steps, (prig.config_name, chunks)
+    for step in steps:
+        assert "\n" not in step["text"] and len(step["text"]) <= 60
+        assert "_" not in step["text"].replace("notes-one", "").replace("notes-two", "")
+    step_chunk = steps[0]["chunk_id"]
+    assert {s["chunk_id"] for s in steps} == {step_chunk}
+    assert any(c["chunk_id"] == step_chunk and c["done"] for c in chunks)
+    # No empty bubble was ever opened.
+    assert all(c["text"] for c in chunks if not c["done"])
+
+
+async def test_steps_replace(prig):
+    _replies, chunks = await _turn(prig, "please read the notes")
+    steps = _steps(chunks)
+    assert len(steps) >= 2, (prig.config_name, chunks)
+    first, second = steps[0], steps[-1]
+    assert first["chunk_id"] == second["chunk_id"]
+    assert "notes-one.txt" in first["text"]
+    assert "notes-two.txt" in second["text"] and "notes-one.txt" not in second["text"]
+
+
+async def test_answer_persists(streaming_rig):
+    replies, chunks = await _turn(streaming_rig, "please read the notes")
+    assert replies == [ANSWER]
+    answer_frames = [c["text"] for c in chunks if not c["done"] and not _is_step(c["text"])]
+    assert answer_frames, chunks
+    for text in answer_frames:
+        assert ANSWER.startswith(text), text
+    # Uncut: the last streamed frame is the whole multi-line answer, not one
+    # 60-character line.
+    assert answer_frames[-1] == ANSWER
+    # No step after the first answer frame (steps and answer never share a bubble).
+    first_answer = next(i for i, c in enumerate(chunks) if c["text"] == answer_frames[0])
+    assert not any(_is_step(c["text"]) for c in chunks[first_answer:] if not c["done"])
+
+
+async def test_emoji_answer_persists(prig):
+    for marker, answer in EMOJI_ANSWERS.items():
+        replies, chunks = await _turn(prig, f"answer {marker}")
+        assert replies == [answer], (prig.config_name, marker, replies)
+        for c in chunks:
+            if not c["done"]:
+                assert answer.startswith(c["text"]), (marker, c["text"])
+    assert prig.replies().count(EMOJI_ANSWERS["emoji-books"]) == 1
+
+
+@pytest.mark.parametrize("config", sorted(CONFIGS))
+async def test_progress_never_persisted_without_model_latency(tmp_path, monkeypatch, config):
+    """An instant tool call can reach Hermes before its stream consumer has
+    started; Hermes then sends that progress line through ``send`` (its
+    progress queue). It still never becomes a message."""
+    async for rig in _rig(
+        tmp_path, monkeypatch, extra_yaml=CONFIGS[config], scripts=_scripts(tmp_path)
+    ):
+        replies, chunks = await _turn(rig, "please read the notes")
+        assert replies == [ANSWER], (config, replies)
+        assert not any(_is_step(r) for r in rig.replies())
+        assert all(c["text"] for c in chunks if not c["done"])

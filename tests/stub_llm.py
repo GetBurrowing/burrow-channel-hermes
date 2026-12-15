@@ -5,6 +5,12 @@ calls the model from worker threads with a synchronous client). Every chat
 request is recorded whole, so a test can read which ``model`` a turn asked for
 and exactly which messages it sent. Replies are canned; streaming and
 non-streaming requests are both answered.
+
+Scripted turns: ``scripts[marker]`` is a list of steps for an agent turn
+whose last user message contains ``marker``. Step i answers the request that
+carries i tool results after that user message: ``Tools([(name, args), ..])``
+asks for those tool calls, ``Text(s)`` answers with ``s`` (streamed in a few
+deltas when the request streams). Past the end, the last step repeats.
 """
 
 from __future__ import annotations
@@ -12,13 +18,40 @@ from __future__ import annotations
 import json
 import threading
 import time
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 
+@dataclass(frozen=True)
+class Text:
+    text: str
+
+
+@dataclass(frozen=True)
+class Tools:
+    calls: list[tuple[str, dict[str, Any]]]
+
+
+Step = Text | Tools
+
+
+def _split(text: str, parts: int = 3) -> list[str]:
+    """``text`` cut into up to ``parts`` contiguous deltas."""
+    size = max(1, -(-len(text) // parts))
+    return [text[i : i + size] for i in range(0, len(text), size)] or [""]
+
+
 class StubLLM:
-    def __init__(self, models: list[str]) -> None:
+    # Seconds between streamed deltas, so the gateway sees each one separately.
+    DELTA_GAP_S = 0.15
+    # Seconds a scripted agent request waits before answering, like a real
+    # model's latency (0 keeps the canned replies instant).
+    LATENCY_S = 0.0
+
+    def __init__(self, models: list[str], scripts: dict[str, list[Step]] | None = None) -> None:
         self.models = list(models)
+        self.scripts: dict[str, list[Step]] = dict(scripts or {})
         self.requests: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
@@ -68,14 +101,30 @@ class StubLLM:
                 with stub._lock:
                     stub.requests.append(body)
                     n = len(stub.requests)
+                step = stub._scripted(body, n) if "tools" in body else None
+                if step is not None and stub.LATENCY_S:
+                    time.sleep(stub.LATENCY_S)
                 text = f"stub reply {n}"
                 model = body.get("model") or ""
+                if isinstance(step, Tools):
+                    if body.get("stream"):
+                        self._stream_tools(model, step, n)
+                    else:
+                        self._json(200, _tool_completion(model, step, n))
+                    return
+                if isinstance(step, Text):
+                    text = step.text
                 if body.get("stream"):
-                    self._stream(model, text)
+                    # Only a scripted answer is cut into deltas (canned replies stay one).
+                    self._stream(model, text, parts=3 if isinstance(step, Text) else 1)
                 else:
                     self._json(200, _completion(model, text))
 
-            def _stream(self, model: str, text: str) -> None:
+            def _sse(self, chunk: dict[str, Any]) -> None:
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                self.wfile.flush()
+
+            def _stream_tools(self, model: str, step: Tools, n: int) -> None:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -86,15 +135,41 @@ class StubLLM:
                     "created": int(time.time()),
                     "model": model,
                 }
+                calls = [{"index": i, **call} for i, call in enumerate(_tool_calls(step, n))]
                 for delta, finish in (
-                    ({"role": "assistant", "content": text}, None),
-                    ({}, "stop"),
+                    ({"role": "assistant", "content": None, "tool_calls": calls}, None),
+                    ({}, "tool_calls"),
                 ):
+                    self._sse(
+                        {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                    )
+                usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                self._sse({**base, "choices": [], "usage": usage})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+            def _stream(self, model: str, text: str, parts: int = 1) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                base = {
+                    "id": "chatcmpl-stub",
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": model,
+                }
+                deltas = [
+                    ({"role": "assistant", "content": part}, None) for part in _split(text, parts)
+                ]
+                for i, (delta, finish) in enumerate([*deltas, ({}, "stop")]):
+                    if i:
+                        time.sleep(stub.DELTA_GAP_S)
                     chunk = {
                         **base,
                         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
                     }
-                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self._sse(chunk)
                 usage = {
                     **base,
                     "choices": [],
@@ -119,6 +194,14 @@ class StubLLM:
     def base_url(self) -> str:
         assert self._server is not None
         return f"http://127.0.0.1:{self._server.server_address[1]}/v1"
+
+    def _scripted(self, body: dict[str, Any], n: int) -> Step | None:
+        """The scripted step for this agent request, or None (canned reply)."""
+        user = last_user_text(body)
+        for marker, steps in self.scripts.items():
+            if marker in user and steps:
+                return steps[min(_tool_rounds(body), len(steps) - 1)]
+        return None
 
     # ── reading what the gateway sent ────────────────────────────────────
 
@@ -148,6 +231,47 @@ def _completion(model: str, text: str) -> dict[str, Any]:
         ],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
     }
+
+
+def _tool_calls(step: Tools, n: int) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": f"call_{n}_{i}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+        for i, (name, args) in enumerate(step.calls)
+    ]
+
+
+def _tool_completion(model: str, step: Tools, n: int) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-stub",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": _tool_calls(step, n),
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+
+
+def _tool_rounds(request: dict[str, Any]) -> int:
+    """How many assistant tool-call rounds follow the last user message."""
+    messages = request.get("messages") or []
+    last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+    return sum(
+        1 for m in messages[last_user + 1 :] if m.get("role") == "assistant" and m.get("tool_calls")
+    )
 
 
 def _text(content: Any) -> str:

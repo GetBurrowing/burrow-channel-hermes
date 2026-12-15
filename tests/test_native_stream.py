@@ -1,0 +1,364 @@
+"""The native step lane of BurrowAdapter, frame by frame, against the fake core.
+
+Each frame is sent the way Hermes sends it: from a function whose ``self`` is
+a GatewayStreamConsumer (Hermes's real class; its state set by hand here), so
+``send_stream_frame`` reads that consumer's booleans exactly as it does under
+the real gateway. tests/test_gateway_progress_in_loop.py drives the same lane
+with Hermes's real GatewayRunner. The drift guards at the end pin the private
+Hermes internals the classification reads, on whichever Hermes tree
+HERMES_AGENT_SRC names.
+"""
+
+import inspect
+import logging
+from types import SimpleNamespace
+
+import pytest
+from conftest import FAST
+from gateway.config import PlatformConfig
+from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+from test_adapter import hermes_env, settle  # noqa: F401 - hermes_env is an autouse fixture
+
+from hermes_burrow_channel import adapter as adapter_mod
+from hermes_burrow_channel.adapter import FRAME_PROGRESS_SEPARATOR, PROGRESS_SENDERS
+
+CHAT = "sp-1"
+CURSOR = " ▉"
+ANSWER_ID = "0b9e4bfc-1111-4222-8333-444455556666"
+
+
+def consumer(lines=(), accumulated=""):
+    c = object.__new__(GatewayStreamConsumer)
+    c._tool_progress_lines = list(lines)
+    c._accumulated = accumulated
+    c.cfg = SimpleNamespace(cursor=CURSOR)
+    return c
+
+
+async def frame(self, adapter, text, *, finalize=False, turn="turn-1", chat=CHAT):
+    """``self`` is the consumer, as in Hermes's ``_send_frame``."""
+    return await adapter.send_stream_frame(
+        text, finalize=finalize, chat_id=chat, reply_to=None, turn_id=turn
+    )
+
+
+async def plain(adapter, text, turn="turn-1"):
+    """A frame with no consumer on the stack."""
+    return await adapter.send_stream_frame(text, chat_id=CHAT, reply_to=None, turn_id=turn)
+
+
+def chunks(server):
+    return [f[4] for _, f in server.events("reply_chunk")]
+
+
+def replies(server):
+    return [f[4]["content"] for _, f in server.events("reply")]
+
+
+@pytest.fixture
+async def live(server, monkeypatch):
+    monkeypatch.setenv("SUITE_URL", server.url)
+    adapter = adapter_mod.BurrowAdapter(
+        PlatformConfig(enabled=True, extra={"url": server.url, **FAST})
+    )
+
+    async def capture(_event):
+        pass
+
+    adapter.handle_message = capture
+    assert await adapter.connect() is True
+    try:
+        yield adapter
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.fixture(autouse=True)
+def fresh_warning(monkeypatch):
+    monkeypatch.setattr(adapter_mod, "_FALLBACK_WARNED", False)
+
+
+def test_the_adapter_declares_the_native_lane():
+    assert adapter_mod.BurrowAdapter.SUPPORTS_NATIVE_STREAMING is True
+    a = object.__new__(adapter_mod.BurrowAdapter)
+    assert a.supports_native_streaming(chat_type="dm", metadata=None) is True
+    assert a.supports_native_streaming() is True
+
+
+async def test_the_seed_frame_sends_nothing(live, server):
+    assert await frame(consumer(), live, "") is True
+    await settle()
+    assert chunks(server) == [] and replies(server) == []
+
+
+async def test_a_step_is_one_line_and_the_next_replaces_it(live, server):
+    c = consumer(["📖 Reading notes-one.txt"])
+    assert await frame(c, live, "📖 Reading notes-one.txt" + CURSOR) is True
+    c._tool_progress_lines.append("📖 Reading notes-two.txt")
+    await frame(c, live, "📖 Reading notes-one.txt\n📖 Reading notes-two.txt" + CURSOR)
+    await settle()
+    got = chunks(server)
+    assert [g["text"] for g in got] == ["📖 Reading notes-one.txt", "📖 Reading notes-two.txt"]
+    assert len({g["chunk_id"] for g in got}) == 1
+    assert not any(g["done"] for g in got)
+    assert replies(server) == []
+
+
+async def test_the_shown_step_comes_from_the_frame_not_the_raw_list(live, server):
+    # Hermes 1.0 redacts the progress part of the frame for egress; the raw
+    # list it keeps is not redacted. The bubble shows only what the frame says.
+    c = consumer(["💻 terminal: export TOKEN=sk-raw-secret"])
+    await frame(c, live, "💻 terminal: export TOKEN=***" + CURSOR)
+    await settle()
+    assert [g["text"] for g in chunks(server)] == ["💻 terminal: export TOKEN=***"]
+
+
+async def test_a_step_is_trimmed_to_the_step_rules(live, server):
+    long = "💻 terminal: " + "x" * 50 + " and more words to pass sixty characters"
+    await frame(consumer([long]), live, long + CURSOR)
+    await settle()
+    (got,) = chunks(server)
+    cut = "💻 terminal: " + "x" * 29 + "… and more words to pass sixty characters"
+    assert got["text"] == cut[:59] + "…" and len(got["text"]) == 60
+
+
+async def test_answer_text_replaces_the_step_and_steps_never_return(live, server):
+    c = consumer(["📖 Reading a.txt"])
+    await frame(c, live, "📖 Reading a.txt" + CURSOR)
+    # Answer text arrives: Hermes clears the progress lines.
+    c._tool_progress_lines.clear()
+    c._accumulated = "Here is the answer"
+    await frame(c, live, "Here is the answer" + CURSOR)
+    # Text -> tool (S3m): a progress line after answer text is never shown.
+    c._tool_progress_lines.append("📖 Reading b.txt")
+    text = "Here is the answer" + FRAME_PROGRESS_SEPARATOR + "📖 Reading b.txt" + CURSOR
+    await frame(c, live, text)
+    c._accumulated = "Here is the answer, continued"
+    await frame(c, live, "Here is the answer, continued" + FRAME_PROGRESS_SEPARATOR + "x")
+    await settle()
+    texts = [g["text"] for g in chunks(server)]
+    assert texts == ["📖 Reading a.txt", "Here is the answer", "Here is the answer, continued"]
+    assert len({g["chunk_id"] for g in chunks(server)}) == 1
+
+
+async def test_an_answer_containing_the_separator_is_shown_whole(live, server):
+    answer = "Part one\n\n---\nPart two, after a rule, over sixty characters long in total."
+    await frame(consumer([], answer), live, answer + CURSOR)
+    await settle()
+    assert [g["text"] for g in chunks(server)] == [answer]
+
+
+async def test_finalize_with_answer_persists_first_then_done(live, server):
+    c = consumer(["📖 Reading a.txt"])
+    await frame(c, live, "📖 Reading a.txt" + CURSOR)
+    await settle()
+    c._tool_progress_lines.clear()
+    c._accumulated = "Final answer.\nSecond line."
+    assert await frame(c, live, "Final answer.\nSecond line.", finalize=True) is True
+    await settle()
+    assert replies(server) == ["Final answer.\nSecond line."]
+    order = [f[3] for _, f in server.frames if f[3] in ("reply", "reply_chunk")]
+    assert order[-2:] == ["reply", "reply_chunk"]
+    last = chunks(server)[-1]
+    assert last["done"] is True and last["chunk_id"] == chunks(server)[0]["chunk_id"]
+
+
+async def test_frames_after_the_answer_landed_are_dropped(live, server):
+    c = consumer([], "Answer.")
+    await frame(c, live, "Answer." + CURSOR)
+    await frame(c, live, "Answer.", finalize=True)
+    await settle()
+    before = (list(chunks(server)), list(replies(server)))
+    c._tool_progress_lines.append("📖 Reading late.txt")
+    assert await frame(c, live, "Answer." + FRAME_PROGRESS_SEPARATOR + "📖 late") is True
+    assert await frame(c, live, "Answer.", finalize=True) is True
+    await settle()
+    assert (chunks(server), replies(server)) == before
+
+
+async def test_a_step_only_finalize_closes_the_bubble_and_persists_nothing(live, server):
+    c = consumer(["📖 Reading a.txt"])
+    await frame(c, live, "📖 Reading a.txt" + CURSOR)
+    c._tool_progress_lines.clear()
+    # Hermes's placeholder for a stream with no text.
+    assert await frame(c, live, "✅", finalize=True) is True
+    await settle()
+    assert replies(server) == []
+    got = chunks(server)
+    assert got[-1]["done"] is True and len({g["chunk_id"] for g in got}) == 1
+    # A later frame in the same turn opens a fresh bubble (the turn goes on).
+    c._accumulated = "Late answer"
+    await frame(c, live, "Late answer" + CURSOR)
+    await settle()
+    assert chunks(server)[-1]["chunk_id"] != got[0]["chunk_id"]
+
+
+async def test_a_placeholder_finalize_with_nothing_shown_sends_nothing(live, server):
+    c = consumer()
+    await frame(c, live, "")
+    assert await frame(c, live, "✅", finalize=True) is True
+    await settle()
+    assert chunks(server) == [] and replies(server) == []
+
+
+async def test_without_a_consumer_a_frame_is_answer_and_warns_once(live, server, caplog):
+    caplog.set_level(logging.WARNING)
+    assert await plain(live, "📖 Reading looks like a step") is True
+    assert await plain(live, "📖 Reading looks like a step, more") is True
+    await settle()
+    # Fail safe: answer text, never a step, never persisted before finalize.
+    assert [g["text"] for g in chunks(server)] == [
+        "📖 Reading looks like a step",
+        "📖 Reading looks like a step, more",
+    ]
+    assert replies(server) == []
+    warnings = [r for r in caplog.records if "could not read Hermes's stream state" in r.message]
+    assert len(warnings) == 1
+    assert "stream consumer not found" in warnings[0].message
+    # Never the frame text.
+    assert "looks like a step" not in warnings[0].message
+
+
+@pytest.mark.parametrize("missing", ["_tool_progress_lines", "_accumulated", "cfg"])
+async def test_a_consumer_missing_a_field_falls_back_and_names_it(live, server, caplog, missing):
+    caplog.set_level(logging.WARNING)
+    c = consumer(["📖 Reading a.txt"], "")
+    delattr(c, missing)
+    await frame(c, live, "📖 Reading a.txt")
+    await frame(c, live, "📖 Reading a.txt, again")
+    await settle()
+    warnings = [r for r in caplog.records if "could not read Hermes's stream state" in r.message]
+    assert len(warnings) == 1
+    assert missing in warnings[0].message
+    # Taken as answer text: shown whole, nothing persisted yet.
+    assert chunks(server)[-1]["text"] == "📖 Reading a.txt, again"
+    assert replies(server) == []
+
+
+# ── progress that reached send before the native stream started ──────────
+
+
+def _progress_sender():
+    """A function named like Hermes's progress-queue sender, in a gateway
+    module namespace, as in gateway/run_turn_runner.py (fdec) and
+    gateway/run_turn_progress.py (1.0)."""
+    ns = {"__name__": "gateway.run_turn_progress"}
+    exec(
+        "async def _send_progress_text(adapter, chat_id, text):\n"
+        "    return await adapter.send(chat_id=chat_id, content=text, reply_to=None,"
+        " metadata=None)\n",
+        ns,
+    )
+    return ns["_send_progress_text"]
+
+
+async def test_an_early_progress_send_is_a_step_and_the_stream_adopts_it(live, server):
+    send_progress = _progress_sender()
+    result = await send_progress(live, CHAT, "📖 Reading notes-one.txt")
+    assert result.success and result.message_id is None
+    await settle()
+    assert replies(server) == []
+    (early,) = chunks(server)
+    assert early["text"] == "📖 Reading notes-one.txt" and early["done"] is False
+    # The turn's native stream starts: same bubble.
+    c = consumer()
+    await frame(c, live, "")
+    c._tool_progress_lines.append("📖 Reading notes-two.txt")
+    await frame(c, live, "📖 Reading notes-two.txt" + CURSOR)
+    c._tool_progress_lines.clear()
+    c._accumulated = "Answer."
+    await frame(c, live, "Answer.", finalize=True)
+    await settle()
+    assert {g["chunk_id"] for g in chunks(server)} == {early["chunk_id"]}
+    assert chunks(server)[-1]["done"] is True
+    assert replies(server) == ["Answer."]
+
+
+async def test_an_early_step_is_closed_by_the_next_real_message(live, server):
+    await _progress_sender()(live, CHAT, "📖 Reading notes-one.txt")
+    await live.send(CHAT, "The answer, sent plainly.")
+    await settle()
+    assert replies(server) == ["The answer, sent plainly."]
+    (opened, closed) = chunks(server)
+    assert opened["chunk_id"] == closed["chunk_id"] and closed["done"] is True
+
+
+async def test_a_send_from_elsewhere_with_the_same_text_still_persists(live, server):
+    # Caller identity, never text: an answer that looks like progress persists.
+    await live.send(CHAT, "📖 Reading notes-one.txt")
+    await settle()
+    assert replies(server) == ["📖 Reading notes-one.txt"] and chunks(server) == []
+
+
+async def test_an_approval_confirmation_still_persists(live, server):
+    # gateway/slash_commands.py _deliver_approval_confirmation, taken on a
+    # native adapter: a plain send with control-lane metadata.
+    await live.send(
+        CHAT,
+        "Approved. Continuing.",
+        reply_to=ANSWER_ID,
+        metadata={"is_approval_prompt": True, "force_proactive_send": True},
+    )
+    await settle()
+    assert replies(server) == ["Approved. Continuing."]
+
+
+# ── drift guards: the private Hermes internals the classification reads ──
+
+
+def test_drift_consumer_fields_exist_on_a_real_consumer():
+    c = GatewayStreamConsumer(object(), CHAT, StreamConsumerConfig())
+    assert isinstance(c._tool_progress_lines, list)
+    assert isinstance(c._accumulated, str)
+    assert isinstance(c.cfg.cursor, str) and c.cfg.cursor
+    assert c.accepts_tool_progress is False  # native resolves in run()
+
+
+def test_drift_frames_join_answer_and_progress_with_the_separator():
+    c = GatewayStreamConsumer(object(), CHAT, StreamConsumerConfig())
+    c._tool_progress_lines = ["📖 Reading a.txt", "📖 Reading b.txt"]
+    params = inspect.signature(c._compose_frame_content).parameters
+    if params:  # Hermes 1.0: the (redacted) text is passed in
+        composed = c._compose_frame_content("answer")
+        progress_only = c._compose_frame_content("")
+    else:  # fdec926e: reads _accumulated
+        c._accumulated = "answer"
+        composed = c._compose_frame_content()
+        c._accumulated = ""
+        progress_only = c._compose_frame_content()
+    assert composed == "answer" + FRAME_PROGRESS_SEPARATOR + "📖 Reading a.txt\n📖 Reading b.txt"
+    assert progress_only == "📖 Reading a.txt\n📖 Reading b.txt"
+
+
+def test_drift_hermes_calls_send_stream_frame_with_the_kwargs_we_take():
+    from gateway.stream_consumer_transport import StreamTransportMixin
+
+    for name in ("_send_frame", "_try_seed_frame"):
+        src = inspect.getsource(getattr(StreamTransportMixin, name))
+        assert "send_stream_frame(" in src
+        for kw in ("chat_id=", "reply_to=", "turn_id="):
+            assert kw in src, (name, kw)
+    assert "finalize=" in inspect.getsource(StreamTransportMixin._send_frame)
+    assert hasattr(StreamTransportMixin, "_resolve_native_streaming")
+
+
+def test_drift_the_progress_sender_name_exists_in_hermes():
+    import importlib
+
+    found = []
+    for module_name in ("gateway.run_turn_progress", "gateway.run_turn_runner"):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        for obj in vars(module).values():
+            if inspect.isclass(obj):
+                found += [n for n in PROGRESS_SENDERS if n in vars(obj)]
+    assert found, "Hermes's progress-queue sender was renamed"
+
+
+def test_drift_approval_confirmation_on_a_native_adapter_is_a_plain_send():
+    from gateway.slash_commands import GatewaySlashCommandsMixin
+
+    src = inspect.getsource(GatewaySlashCommandsMixin._deliver_approval_confirmation)
+    assert "SUPPORTS_NATIVE_STREAMING" in src and "adapter.send(" in src

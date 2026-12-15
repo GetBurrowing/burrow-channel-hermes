@@ -39,8 +39,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from fake_phoenix import FakePhoenix
-from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.config import GatewayConfig, Platform, PlatformConfig, StreamingConfig
 from gateway.platform_registry import PlatformEntry, platform_registry
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
@@ -113,6 +114,10 @@ class Rig:
     def replies(self) -> list[str]:
         return [f[4].get("content", "") for _, f in self.fake.events("reply")]
 
+    def chunks(self) -> list[dict[str, Any]]:
+        """Every ``reply_chunk`` payload sent, in order."""
+        return [f[4] for _, f in self.fake.events("reply_chunk")]
+
     def session_key(self, space: str = DM) -> str:
         source = SessionSource(platform=Platform("burrow"), chat_id=space, chat_type="dm")
         return self.runner._session_key_for_source(source)
@@ -151,7 +156,18 @@ class Rig:
         return self.replies()[before:]
 
 
-async def _rig(tmp_path: Path, monkeypatch, *, with_default: bool = True):
+async def _rig(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    with_default: bool = True,
+    extra_yaml: str = "",
+    adapter_cls: type[BurrowAdapter] = BurrowAdapter,
+    scripts: dict[str, list[Any]] | None = None,
+):
+    """A real GatewayRunner on a throwaway home. ``extra_yaml`` is appended to
+    that TEST home's config.yaml before the runner starts (a fixture, e.g.
+    ``streaming.enabled: true``); ``scripts`` is StubLLM's scripted turns."""
     home = tmp_path / "hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -179,9 +195,9 @@ async def _rig(tmp_path: Path, monkeypatch, *, with_default: bool = True):
         "BURROW_ALLOWED_USERS",
     ):
         monkeypatch.delenv(name, raising=False)
-    with StubLLM(["model-a", "model-b"]) as llm:
+    with StubLLM(["model-a", "model-b"], scripts) as llm:
         config_path = home / "config.yaml"
-        config_path.write_text(_config_yaml(llm.base_url, with_default=with_default))
+        config_path.write_text(_config_yaml(llm.base_url, with_default=with_default) + extra_yaml)
         async with FakePhoenix() as fake:
             fake.replies["reply"] = ("ok", {})
             monkeypatch.setenv("BURROW_URL", fake.url)
@@ -197,11 +213,18 @@ async def _rig(tmp_path: Path, monkeypatch, *, with_default: bool = True):
             pconfig = PlatformConfig(
                 enabled=True, extra={"url": fake.url, "runtime_id": "rt-in-loop"}
             )
+            # The test home's streaming block, read the way GatewayConfig.from_dict
+            # reads it (the rig builds GatewayConfig itself, not from the file).
+            streaming = (yaml.safe_load(config_path.read_text()) or {}).get("streaming") or {}
             runner = GatewayRunner(
-                GatewayConfig(platforms={platform: pconfig}, sessions_dir=home / "sessions")
+                GatewayConfig(
+                    platforms={platform: pconfig},
+                    sessions_dir=home / "sessions",
+                    streaming=StreamingConfig.from_dict(streaming),
+                )
             )
             assert Path(runner.config.sessions_dir).is_relative_to(tmp_path)
-            adapter = BurrowAdapter(pconfig)
+            adapter = adapter_cls(pconfig)
             runner.adapters[platform] = adapter
             # As the gateway wires every adapter (gateway/run_adapters.py).
             adapter.set_message_handler(runner._primary_message_handler())

@@ -42,6 +42,10 @@ dev = [
     "openai",
     "httpx",
     "psutil",
+    # tests/test_gateway_progress_in_loop.py runs Hermes's read_file tool; at
+    # hermes-agent 1.0.3 a tool turn imports snowballstemmer (without it the
+    # turn ends with "No module named 'snowballstemmer'").
+    "snowballstemmer",
 ]
 
 [tool.setuptools]

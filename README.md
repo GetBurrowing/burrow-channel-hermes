@@ -332,6 +332,7 @@ through it. Since v0.4.0 the server is named `burrow`.
 | `hermes_burrow_channel/burrow_client.py` | asyncio Phoenix V2 client for core's `/runtime/ws` socket |
 | `hermes_burrow_channel/config.py` | `BurrowConfig.from_extra(extra, env)`: `PlatformConfig.extra` keys, env overrides; `resolve_token()`, the token file |
 | `hermes_burrow_channel/mcp_bridge.py` | the stdio MCP server that relays to Burrow's `/mcp` with the token from the file |
+| `hermes_burrow_channel/steps.py` | `step_line()`: Hermes's progress line trimmed to one plain-text step (see Progress in Burrow) |
 | `hermes_burrow_channel/redact.py` | `redact()` and `RedactingLogger`: the only path a log record takes |
 | `hermes_burrow_channel/_build.py` | `BUILD`, stamped by the installer, never read from git at runtime |
 | `hermes_burrow_channel/platform_rename.py` | moves a home's sessions, routes and cron targets from the pre-v0.5.0 platform key (see Platform rename) |
@@ -627,6 +628,47 @@ cannot delete a preview); a finalized handle accepts the same text again as a
 no-op and refuses different text. If the finalize `reply` fails, done:true is
 not sent and the bubble stays with the last text. A stream Hermes abandons
 without a finalize edit leaves its bubble until the viewer reloads.
+
+That edit path is what Hermes uses when its native lane (below) is off for a
+turn, for example after a frame failed; it is kept unchanged.
+
+### Progress in Burrow
+
+Tool progress ("📖 Reading notes.txt", "💻 terminal: npm test") is shown as a
+temporary step while the agent works and is gone once the answer lands. The
+answer is the only permanent message. This works with Hermes's default
+config; nothing in `config.yaml` needs to change, and the plugin never writes
+`streaming.*` or `tool_progress` settings.
+
+How: the adapter declares Hermes's native streaming lane
+(`SUPPORTS_NATIVE_STREAMING` and `supports_native_streaming()`), so Hermes
+sends each frame of a turn to `send_stream_frame` and puts tool progress into
+those frames instead of posting it with `send`. Each frame becomes a
+`reply_chunk` on one `chunk_id` per turn:
+
+- before any answer text, the bubble holds ONE step line: Hermes's own words,
+  first line only, any token over 30 characters cut to 29 plus "…", at most 60
+  characters, plain text (core renders the bubble as plain text). The next
+  step replaces it;
+- once answer text streams, the bubble shows only the answer, and no step is
+  shown again in that answer;
+- the finalizing frame persists the answer as a `reply`, then sends done:true;
+  a turn with no answer text just gets done:true, and nothing is persisted;
+- a frame that arrives after the answer landed is dropped.
+
+The adapter tells a step from answer text by the state of Hermes's stream
+consumer that sends the frame (does it hold progress lines, does it hold
+answer text), never by the wording, so an answer that starts with "📚" or "❌"
+is posted whole. A progress line Hermes sends through `send` before the
+turn's stream has started (its progress queue) is recognised by the Hermes
+function that sends it, and is shown as a step too.
+
+This reads private Hermes internals (`GatewayStreamConsumer._tool_progress_lines`,
+`_accumulated`, `cfg.cursor`; the progress sender's name). Every Hermes pin
+bump re-runs the drift guards in `tests/test_native_stream.py`. If a Hermes
+release changes them, frames are treated as answer text (shown in the bubble,
+persisted only when the turn finalizes, never lost) and the adapter logs one
+warning per process naming what it could not read.
 
 Not built: history injection on first contact per space, and inbound
 attachments (`message.attachments`) are not passed to Hermes yet.

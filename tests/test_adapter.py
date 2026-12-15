@@ -440,7 +440,7 @@ async def test_streamed_response_is_one_chunk_id_ending_done_true(live, server):
 async def test_non_streamed_send_is_a_plain_reply(live, server):
     consumer = GatewayStreamConsumer(live, "sp-1", StreamConsumerConfig(edit_interval=0.01))
     # The whole answer arrives before the first tick: the consumer's first
-    # send is its finalize send, which carries no expect_edits.
+    # frame is its finalize, so nothing was ever shown and no bubble opens.
     consumer.on_delta("short answer")
     consumer.finish("short answer")
     task = asyncio.create_task(consumer.run())
