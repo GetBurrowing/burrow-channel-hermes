@@ -188,3 +188,32 @@ async def test_default_config_steps_come_through_the_native_lane(tmp_path, monke
         native_steps = [t for t in rig.adapter.native_frames if _is_step(t)]
         assert native_steps, rig.adapter.native_frames
         assert replies == [ANSWER], replies
+
+
+INTERIM_OFF = "display:\n  interim_assistant_messages: false\n"
+
+
+@pytest.mark.parametrize("latency", [0.0, LATENCY_S])
+async def test_progress_never_persisted_with_interim_messages_and_streaming_off(
+    tmp_path, monkeypatch, latency
+):
+    """With ``display.interim_assistant_messages: false`` and streaming off,
+    Hermes creates no stream consumer, so nothing reaches the native lane. Its
+    progress lines go through its progress queue (``_send_progress_text``),
+    which the adapter shows as a temporary step: still never a message."""
+    async for rig in _rig(
+        tmp_path,
+        monkeypatch,
+        extra_yaml=INTERIM_OFF,
+        adapter_cls=CountingAdapter,
+        scripts=_scripts(tmp_path),
+    ):
+        rig.llm.LATENCY_S = latency
+        replies, chunks = await _turn(rig, "please read the notes")
+        assert replies == [ANSWER], replies
+        assert not any(_is_step(r) for r in rig.replies())
+        assert rig.adapter.native_frames == []
+        steps = _steps(chunks)
+        assert steps, chunks
+        step_chunk = steps[0]["chunk_id"]
+        assert [c["done"] for c in chunks if c["chunk_id"] == step_chunk].count(True) == 1

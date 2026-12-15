@@ -10,7 +10,8 @@ Scripted turns: ``scripts[marker]`` is a list of steps for an agent turn
 whose last user message contains ``marker``. Step i answers the request that
 carries i tool results after that user message: ``Tools([(name, args), ..])``
 asks for those tool calls, ``Text(s)`` answers with ``s`` (streamed in a few
-deltas when the request streams). Past the end, the last step repeats.
+deltas when the request streams; ``delay_s`` holds it back that long first).
+Past the end, the last step repeats.
 ``Cut(s)`` streams ``s`` in a few deltas and then resets the connection with no
 finish chunk, as a dropped model connection does; every later request for that
 marker (Hermes's retries) is refused with HTTP 400, so Hermes gives up.
@@ -31,6 +32,8 @@ from typing import Any
 @dataclass(frozen=True)
 class Text:
     text: str
+    # Extra seconds this step waits before answering (a slow model turn).
+    delay_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -125,6 +128,8 @@ class StubLLM:
                     return
                 if step is not None and stub.LATENCY_S:
                     time.sleep(stub.LATENCY_S)
+                if isinstance(step, Text) and step.delay_s:
+                    time.sleep(step.delay_s)
                 text = f"stub reply {n}"
                 model = body.get("model") or ""
                 if isinstance(step, Tools):

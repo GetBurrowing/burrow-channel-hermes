@@ -333,6 +333,7 @@ through it. Since v0.4.0 the server is named `burrow`.
 | `hermes_burrow_channel/config.py` | `BurrowConfig.from_extra(extra, env)`: `PlatformConfig.extra` keys, env overrides; `resolve_token()`, the token file |
 | `hermes_burrow_channel/mcp_bridge.py` | the stdio MCP server that relays to Burrow's `/mcp` with the token from the file |
 | `hermes_burrow_channel/steps.py` | `step_line()`: Hermes's progress line trimmed to one plain-text step (see Progress in Burrow) |
+| `hermes_burrow_channel/notices.py` | `reshape()`: a Hermes background-task notice as a temporary line or a two-line failure (see Background-task notices) |
 | `hermes_burrow_channel/redact.py` | `redact()` and `RedactingLogger`: the only path a log record takes |
 | `hermes_burrow_channel/_build.py` | `BUILD`, stamped by the installer, never read from git at runtime |
 | `hermes_burrow_channel/platform_rename.py` | moves a home's sessions, routes and cron targets from the pre-v0.5.0 platform key (see Platform rename) |
@@ -692,6 +693,38 @@ persisted only when the turn finalizes, never lost) and the adapter logs one
 warning per process naming what it could not read. A missing turn-end signal
 is warned about the same way: bubbles then close on the next message or turn,
 and a finished answer is posted at most 5 s after it finalized.
+
+### Background-task notices
+
+When a command the agent started in the background finishes, Hermes's process
+watcher (`_send_watcher_message`) posts a notice through `send`. The adapter
+recognises such a send by that calling function, never by its text, and reads
+the notice with Hermes's own wording (the literals of older Hermes, or the
+strings Hermes 1.0's `t()` returns for `gateway.background.*`):
+
+- **finished** ("✅ Background task finished — `cmd` (3s)") and **still
+  running** ("⏳ Background task still running — `cmd`"): a temporary bubble
+  holding Hermes's first line through the step rules above, removed after
+  10 s. Nothing is persisted. A new turn's bubble in that chat replaces it
+  straight away, and a newer notice replaces an older one;
+- **failed**: ONE persisted message of two lines, in Hermes's words. Line 1 is
+  Hermes's first line without its "Last output:" lead-in, the command
+  re-trimmed inside its code span (first line, tokens over 30 characters cut
+  to 29 plus "…", at most 60 characters; a double-backtick span when the
+  command holds a backtick). Line 2 is Hermes's closing ask, "Ask me to rerun
+  it or show the full log." The output tail and any traceback are dropped; the
+  agent still holds the full log, so asking for it works:
+
+  > ❌ Background task failed — `npm test` (12s, exit 1)
+  > Ask me to rerun it or show the full log.
+
+- a watcher notice in a shape the adapter does not recognise is posted as
+  Hermes sent it, with one warning per process naming what was missing.
+
+Hermes usually posts such a notice while the turn that started the process is
+still running (otherwise the agent reports the result itself in a new turn),
+so a finished notice can show beside that turn's own bubble. A model answer that
+reads exactly like a notice is a normal answer and is posted whole.
 
 Not built: history injection on first contact per space, and inbound
 attachments (`message.attachments`) are not passed to Hermes yet.

@@ -126,6 +126,7 @@ from .config import (
 )
 from .envelope import frame_trusted, wrap_untrusted
 from .inbound import Attention, parse_attention
+from .notices import Notice, reshape
 from .redact import RedactingLogger
 from .steps import step_line, stopped_message
 
@@ -372,10 +373,29 @@ TURN_END_GRACE_S = 1.5
 FINAL_HOLD_CAP_S = 5.0
 # A final send repeating a stream answer persisted this recently is a duplicate.
 RECENT_PERSIST_S = 30.0
+# The Hermes function whose ``send`` is a background-task notice from its
+# process watcher (gateway/run_notifications.py, both pinned trees).
+WATCHER_SENDERS = frozenset({"_send_watcher_message"})
+# How long a finished or still-running notice stays up as a temporary bubble.
+NOTICE_BUBBLE_S = 10.0
 
 _FALLBACK_WARNED = False
+# The _SIGNAL_WARNED key of the unrecognised-notice warning.
+NOTICE_SHAPE_WARNING = "background-task notice shape"
 # Missing Hermes signals already warned about, once per process each.
 _SIGNAL_WARNED: set[str] = set()
+
+
+@dataclass
+class _NoticeBubble:
+    """A background-task notice shown as a temporary bubble."""
+
+    chunk_id: str
+    text: str
+    # The chat's turn ids that had a stream when the notice was shown: a
+    # stream for any other turn is a new turn, which replaces the notice.
+    turns: frozenset
+    timer: asyncio.Task | None = None
 
 
 @dataclass(frozen=True)
@@ -485,6 +505,18 @@ def _missing_turn_end_signals() -> list[str]:
     if not any(hasattr(_Base, name) for name in FINAL_SENDERS):
         missing.append("a final-send function (" + ", ".join(sorted(FINAL_SENDERS)) + ")")
     return missing
+
+
+def _missing_watcher_sender() -> str | None:
+    """The Hermes watcher sender this adapter recognises notices by, when
+    this Hermes lacks it."""
+    try:
+        from gateway.run import GatewayRunner
+    except Exception:  # noqa: BLE001
+        return "gateway.run.GatewayRunner"
+    if not any(hasattr(GatewayRunner, name) for name in WATCHER_SENDERS):
+        return "GatewayRunner." + "/".join(sorted(WATCHER_SENDERS))
+    return None
 
 
 def _undo_display_close(text: str) -> str:
@@ -621,6 +653,8 @@ class BurrowAdapter(BasePlatformAdapter):
         # still waiting on (send_slash_confirm). One per chat: a newer prompt
         # supersedes the older one, as Hermes's own registry does per session.
         self._confirms: dict[str, _PendingConfirm] = {}
+        # chat_id -> the background-task notice shown there as a temporary bubble.
+        self._notices: dict[str, _NoticeBubble] = {}
         self.client: BurrowClient | None = None
 
     @property
@@ -678,6 +712,7 @@ class BurrowAdapter(BasePlatformAdapter):
         self._mark_connected()
         self._log.info("Burrow: joined runtime:%s", cfg.runtime_id)
         self._check_turn_end_signals()
+        self._check_notice_signals()
         self._wire_plugin_handlers(None)
         return True
 
@@ -689,6 +724,10 @@ class BurrowAdapter(BasePlatformAdapter):
         for task in self._stream_timers.values():
             task.cancel()
         self._stream_timers.clear()
+        for notice in self._notices.values():
+            if notice.timer is not None:
+                notice.timer.cancel()
+        self._notices.clear()
         try:
             self._release_platform_lock()
         except Exception:  # noqa: BLE001 - releasing a lock we never took is fine
@@ -941,6 +980,10 @@ class BurrowAdapter(BasePlatformAdapter):
             stream.reply_extras = _reply_extras(reply_to)
         else:
             stream = _StepStream(chunk_id=str(uuid.uuid4()), reply_extras=_reply_extras(reply_to))
+        notice = self._notices.get(chat_id)
+        if notice is not None and turn_id not in notice.turns:
+            # A new turn's bubble replaces the notice (one bubble per participant).
+            self._close_notice(chat_id)
         self._step_streams[key] = stream
         while len(self._step_streams) > STREAM_CAPACITY:
             self._step_streams.popitem(last=False)
@@ -969,6 +1012,15 @@ class BurrowAdapter(BasePlatformAdapter):
             return
         _SIGNAL_WARNED.add(missing)
         self._log.warning("Burrow: this Hermes has no %s; %s", missing, effect)
+
+    def _check_notice_signals(self) -> None:
+        missing = _missing_watcher_sender()
+        if missing is not None:
+            self._warn_signal(
+                missing,
+                "background-task notices cannot be recognised and are posted as Hermes "
+                "sends them, output and traceback included",
+            )
 
     def _check_turn_end_signals(self) -> None:
         for missing in _missing_turn_end_signals():
@@ -1127,6 +1179,11 @@ class BurrowAdapter(BasePlatformAdapter):
             if not stream.finalized:
                 stream.finalized = True
                 await self._push_done(stream.chat_id, stream.chunk_id, stream.text)
+        for chat_id, notice in list(self._notices.items()):
+            self._notices.pop(chat_id, None)
+            if notice.timer is not None:
+                notice.timer.cancel()
+            await self._push_done(chat_id, notice.chunk_id, notice.text)
 
     async def _push_done(self, chat_id: str, chunk_id: str, text: str) -> None:
         payload = {"space_id": chat_id, "chunk_id": chunk_id, "text": text, "done": True}
@@ -1150,6 +1207,8 @@ class BurrowAdapter(BasePlatformAdapter):
                 client.send_reply_chunk(stream.chat_id, stream.chunk_id, stream.text, True)
                 stream.finalized = True
                 self._streams.pop(handle, None)
+        for chat_id in list(self._notices):
+            self._close_notice(chat_id)
 
     # ── native frames ────────────────────────────────────────────────────
 
@@ -1248,7 +1307,7 @@ class BurrowAdapter(BasePlatformAdapter):
         """A real message landed in this chat: an early step bubble that no
         native stream adopted is closed."""
         early = self._step_streams.pop((chat_id, None), None)
-        if early is not None:
+        if early is not None and not early.closed:
             self._close_bubble(chat_id, early)
 
     async def send(self, chat_id, content, reply_to=None, metadata=None) -> SendResult:
@@ -1257,6 +1316,8 @@ class BurrowAdapter(BasePlatformAdapter):
         caller = sys._getframe(1)
         if _called_from_progress_sender(caller):
             return self._early_step(chat_id, content)
+        if _caller_named(caller, WATCHER_SENDERS):
+            return await self._watcher_send(chat_id, content, reply_to)
         if (metadata or {}).get("expect_edits"):
             # Hermes left the native lane mid-turn: it seals the native stream
             # with a finalize, then re-sends the whole answer on this edit
@@ -1285,6 +1346,65 @@ class BurrowAdapter(BasePlatformAdapter):
         if result.success:
             self._close_early_bubble(chat_id)
         return result
+
+    # ── background-task notices ──────────────────────────────────────────
+
+    async def _watcher_send(self, chat_id: str, content: Any, reply_to: Any) -> SendResult:
+        """A send from Hermes's process watcher (told by its caller, never its
+        text). Finished and still-running notices are a temporary bubble; a
+        failure is one persisted two-line message; an unrecognised shape is
+        posted unchanged."""
+        notice = reshape(content) if isinstance(content, str) else Notice(None, reason="not text")
+        if notice.kind == "temporary":
+            self._show_notice(chat_id, notice.text)
+            return SendResult(success=True, message_id=None)
+        text = content
+        if notice.kind == "failure":
+            text = notice.text
+        else:
+            self._warn_notice_shape(notice.reason)
+        return await self._reply(chat_id, text, _reply_extras(reply_to))
+
+    def _warn_notice_shape(self, reason: str) -> None:
+        """Once per process: a watcher notice was not recognised. Names the
+        missing piece, never the text."""
+        self._log.debug("Burrow: background-task notice not recognised (%s)", reason)
+        if NOTICE_SHAPE_WARNING in _SIGNAL_WARNED:
+            return
+        _SIGNAL_WARNED.add(NOTICE_SHAPE_WARNING)
+        self._log.warning(
+            "Burrow: a background-task notice from Hermes's _send_watcher_message has a "
+            "shape this plugin does not recognise (%s); it was posted unchanged",
+            reason,
+        )
+
+    def _show_notice(self, chat_id: str, line: str) -> None:
+        """A temporary bubble holding ``line``, closed after NOTICE_BUBBLE_S."""
+        self._close_notice(chat_id)
+        notice = _NoticeBubble(
+            chunk_id=str(uuid.uuid4()),
+            text=line,
+            turns=frozenset(turn for cid, turn in self._step_streams if cid == chat_id),
+        )
+        self._notices[chat_id] = notice
+        self.client.send_reply_chunk(chat_id, notice.chunk_id, line, False)
+
+        async def expire() -> None:
+            await asyncio.sleep(NOTICE_BUBBLE_S)
+            if self._notices.get(chat_id) is notice:
+                notice.timer = None
+                self._close_notice(chat_id)
+
+        notice.timer = asyncio.ensure_future(expire())
+
+    def _close_notice(self, chat_id: str) -> None:
+        notice = self._notices.pop(chat_id, None)
+        if notice is None:
+            return
+        if notice.timer is not None:
+            notice.timer.cancel()
+        if self._usable(chat_id) is None:
+            self.client.send_reply_chunk(chat_id, notice.chunk_id, notice.text, True)
 
     async def edit_message(
         self, chat_id, message_id, content, *, finalize: bool = False, **_kwargs
