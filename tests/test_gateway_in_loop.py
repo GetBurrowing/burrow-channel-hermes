@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import itertools
 import sys
 import uuid
@@ -53,7 +54,12 @@ from gateway.session import SessionSource
 from stub_llm import StubLLM, conversation, last_user_text
 
 from hermes_burrow_channel import adapter as adapter_mod
-from hermes_burrow_channel.adapter import BurrowAdapter, register
+from hermes_burrow_channel.adapter import (
+    APPROVAL_FOOTER_DENY_ONLY,
+    BurrowAdapter,
+    _command_preview,
+    register,
+)
 from hermes_burrow_channel.envelope import TAG
 
 OWNER = "86149c7d-0000-7000-8000-00000000c0de"
@@ -490,10 +496,18 @@ def _flag(victim: Path) -> str:
     return f"[[terminal: rm -r {victim}]]"
 
 
-def _victim(tmp_path: Path) -> Path:
-    victim = tmp_path / "victim"
+def _victim(tmp_path: Path, name: str = "victim") -> Path:
+    victim = tmp_path / name
     victim.mkdir(exist_ok=True)
     return victim
+
+
+def _approved(victim: Path, suffix: str = "") -> str:
+    return f"Approved once: `{_command_preview(f'rm -r {victim}{suffix}')}`"
+
+
+def _denied(victim: Path, suffix: str = "") -> str:
+    return f"Denied: `{_command_preview(f'rm -r {victim}{suffix}')}` will not run."
 
 
 async def _timed_out(rig: Rig) -> None:
@@ -515,7 +529,7 @@ async def test_owner_approve_runs_once_and_the_next_one_asks_again(rig_approvals
     assert victim.exists()  # nothing runs before the answer
 
     done = await rig.say("/approve")
-    assert done[0] == "Approved once.", done
+    assert done[0] == _approved(victim), done
     assert not victim.exists()
 
     # The SAME flagged command again: approve-once granted nothing beyond that
@@ -536,7 +550,7 @@ async def test_owner_deny_does_not_run_it(rig_approvals, tmp_path, word):
     victim = _victim(tmp_path)
     await rig.ask(_flag(victim), _is_approval_prompt)
     done = await rig.say(word)
-    assert done[0] == "Denied; it will not run.", done
+    assert done[0] == _denied(victim), done
     assert victim.exists()
     assert rig.config_sha() == sha
 
@@ -547,7 +561,7 @@ async def test_owner_bare_approve_runs_it_once(rig_approvals, tmp_path):
     victim = _victim(tmp_path)
     await rig.ask(_flag(victim), _is_approval_prompt)
     done = await rig.say("approve")
-    assert done[0] == "Approved once.", done
+    assert done[0] == _approved(victim), done
     assert not victim.exists()
 
 
@@ -641,6 +655,107 @@ async def test_approve_with_both_prompts_pending_answers_neither(rig_approvals, 
     await rig.ask("cancel", lambda r: True)
     assert rig.session_id() == sid
     done = await rig.say("/approve")
-    assert done[0] == "Approved once.", done
+    assert done[0] == _approved(victim), done
     assert not victim.exists()
     assert rig.session_id() == sid
+
+
+# Longer than Hermes's command preview budget (``_EA_CMD_BUDGET``, 3000 chars
+# on both pinned trees): the prompt shows a cut preview.
+LONG_TAIL = " ; true # " + "x" * 3200
+
+
+async def test_a_command_too_long_to_show_whole_cannot_be_approved(rig_approvals, tmp_path):
+    """fdec926e still offers Approve on a cut preview, where an appended
+    ``; curl ... | sh`` would sit unseen. A command not shown whole in the
+    prompt offers only /deny, and the owner's /approve does not run it."""
+    rig = rig_approvals
+    victim = _victim(tmp_path)
+    command = f"rm -r {victim}{LONG_TAIL}"
+    prompt = await rig.ask(f"[[terminal: {command}]]", _is_approval_prompt)
+    (text,) = [r for r in prompt if _is_approval_prompt(r)]
+    assert command not in text  # the preview really is cut
+    assert "/deny" in text and "`/approve`" not in text
+    refused = await rig.ask("/approve", lambda r: r == APPROVAL_FOOTER_DENY_ONLY)
+    assert APPROVAL_FOOTER_DENY_ONLY in refused
+    assert victim.exists()
+    done = await rig.say("/deny")
+    assert done[0] == _denied(victim, LONG_TAIL), done
+    assert victim.exists()
+
+
+async def test_the_reply_names_the_command_each_answer_resolved(rig_approvals, tmp_path):
+    """One turn, two flagged commands (Hermes runs terminal calls one at a
+    time): each reply names the command that answer resolved."""
+    rig = rig_approvals
+    first, second = _victim(tmp_path, "first"), _victim(tmp_path, "second")
+    assert _approved(first) != _approved(second)  # the previews tell them apart
+    await rig.ask(f"[[terminal: rm -r {first}]] [[terminal: rm -r {second}]]", _is_approval_prompt)
+    done = await rig.ask("/approve", lambda r: r.startswith("Approved once"))
+    assert _approved(first) in done, done
+    await rig.fake.wait_for(
+        lambda: sum(_is_approval_prompt(r) for r in rig.replies()) >= 2, timeout=TURN_TIMEOUT
+    )
+    done = await rig.say("/deny")
+    assert done[0] == _denied(second), done
+    assert not first.exists() and second.exists()
+
+
+def _gateway_wait():
+    """Hermes's blocking approval wait, wherever this Hermes keeps it."""
+    try:
+        from approval import gateway_wait
+    except ImportError:
+        from tools import approval_gateway_wait as gateway_wait
+    return gateway_wait
+
+
+async def test_two_pending_approvals_each_reply_names_the_one_resolved(rig_approvals, tmp_path):
+    """Two approvals pending in one session AT ONCE, through Hermes's real
+    queue and wait (fdec926e's resolver takes the oldest entry when no request
+    is named). Each answer's reply names the command that answer resolved, and
+    each waiter gets exactly that answer."""
+    rig = rig_approvals
+    loop = asyncio.get_running_loop()
+    key = rig.session_key()
+    takes_request_id = "request_id" in inspect.signature(rig.adapter.send_exec_approval).parameters
+    commands = {"a": f"rm -r {tmp_path / 'aaa'}", "b": f"rm -r {tmp_path / 'bbb'}"}
+    assert _command_preview(commands["a"]) != _command_preview(commands["b"])
+
+    def notify(data: dict) -> None:
+        extra = {"request_id": data.get("request_id")} if takes_request_id else {}
+        coro = rig.adapter.send_exec_approval(
+            chat_id=DM,
+            command=data["command"],
+            session_key=key,
+            description="delete in root path",
+            **extra,
+        )
+        asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=15)
+
+    def wait(name: str) -> dict:
+        return _gateway_wait()._await_gateway_decision(
+            key, notify, {"command": commands[name], "pattern_key": f"test-{name}"}
+        )
+
+    results: dict[str, dict] = {}
+
+    async def start(name: str) -> asyncio.Future:
+        before = sum(_is_approval_prompt(r) for r in rig.replies())
+        fut = loop.run_in_executor(None, lambda: results.setdefault(name, wait(name)))
+        await rig.fake.wait_for(
+            lambda: sum(_is_approval_prompt(r) for r in rig.replies()) > before,
+            timeout=TURN_TIMEOUT,
+        )
+        return fut
+
+    fa = await start("a")
+    fb = await start("b")
+    assert len(rig.adapter._approvals[DM]) == 2
+    denied = await rig.ask("/deny", lambda r: r.startswith("Denied"))
+    assert f"Denied: `{_command_preview(commands['a'])}` will not run." in denied, denied
+    approved = await rig.ask("/approve", lambda r: r.startswith("Approved"))
+    assert f"Approved once: `{_command_preview(commands['b'])}`" in approved, approved
+    await asyncio.wait_for(asyncio.gather(fa, fb), TURN_TIMEOUT)
+    assert results["a"]["choice"] == "deny"
+    assert results["b"]["choice"] == "once"

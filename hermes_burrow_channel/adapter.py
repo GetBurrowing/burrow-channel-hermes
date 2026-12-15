@@ -281,6 +281,25 @@ APPROVAL_FOOTER_ONCE = (
     "From Burrow a command can only be approved once; session and always are not available."
 )
 APPROVAL_FOOTER_DENY_ONLY = "Reply `/deny` to cancel. This one cannot be approved from Burrow."
+APPROVAL_FOOTER_CUT = (
+    "The command is too long to show whole here, so it cannot be approved from Burrow. "
+    + APPROVAL_FOOTER_DENY_ONLY
+)
+COMMAND_PREVIEW_CHARS = 80
+
+
+def _command_preview(command: Any) -> str:
+    """One line, at most COMMAND_PREVIEW_CHARS, no backticks: safe inside a code
+    span. A long command keeps its head AND its tail, where commands that share
+    a prefix differ (and where an appended ``; curl ... | sh`` would sit)."""
+    text = " ".join(str(command or "").split()).replace("`", "'")
+    if len(text) > COMMAND_PREVIEW_CHARS:
+        head = COMMAND_PREVIEW_CHARS // 2
+        tail = COMMAND_PREVIEW_CHARS - head - 1
+        text = text[:head] + "\u2026" + text[-tail:]
+    return text
+
+
 AMBIGUOUS_TEXT = (
     "Two confirmations are waiting here: a session reset and a flagged command. "
     "Reply `cancel` to drop the reset, or `/deny` to refuse the command, then answer the other."
@@ -757,22 +776,36 @@ class BurrowAdapter(BasePlatformAdapter):
                 rendered.remove(pending)
             module = exec_approval_module()
             count = 0
+            target: dict[str, Any] = {}
             try:
+                # The entry this answer resolves, read first so the reply names
+                # the command that was actually answered. Hermes 1.0 names the
+                # prompt's request; fdec926e names none, and its resolver takes
+                # the OLDEST pending entry, so that entry is pinned by its id.
+                queued = module.list_gateway_approvals(pending.session_key) if module else []
+                if pending.request_id:
+                    target = next(
+                        (d for d in queued if d.get("request_id") == pending.request_id), {}
+                    )
+                elif queued:
+                    target = queued[0]
+                request_id = pending.request_id or target.get("request_id")
                 card = getattr(module, "resolve_gateway_approval_card", None)
                 if card is not None and pending.request_id:
                     count = card(pending.session_key, answer.choice, pending.request_id)
                 elif module is not None:
                     count = module.resolve_gateway_approval(
-                        pending.session_key, answer.choice, request_id=pending.request_id
+                        pending.session_key, answer.choice, request_id=request_id
                     )
             except Exception as exc:  # noqa: BLE001 - reported to the chat, never raised
                 self._log.warning("Burrow: approval resolve failed: %s", type(exc).__name__)
+            command = _command_preview(target.get("command"))
             if not count:
                 text = "That approval has expired or was already answered; nothing was run."
             elif answer.choice == "once":
-                text = "Approved once."
+                text = f"Approved once: `{command}`"
             else:
-                text = "Denied; it will not run."
+                text = f"Denied: `{command}` will not run."
             if count:
                 self.resume_typing_for_chat(answer.chat_id)
         if text and self._usable(answer.chat_id) is None:
@@ -894,6 +927,13 @@ class BurrowAdapter(BasePlatformAdapter):
         if (problem := self._usable(prompt.chat_id)) is not None:
             return problem
         allow_once = any(choice == "once" for _label, choice, _style in prompt.actions)
+        # Approve only what the owner can read whole. Hermes fits the command
+        # to a character budget (``_ea_fit``); 1.0.3 then offers Deny only, but
+        # fdec926e still offers Approve on a cut preview, where an appended
+        # ``; curl ... | sh`` would sit unseen. Whatever Hermes offered, a
+        # command not shown whole in the posted text cannot be approved here.
+        shown_whole = str(prompt.command or "") in str(prompt.text or "")
+        allow_once = allow_once and shown_whole
         pending = _PendingApproval(
             session_key=str(prompt.session_key),
             request_id=getattr(prompt, "request_id", None),
@@ -901,7 +941,13 @@ class BurrowAdapter(BasePlatformAdapter):
         )
         # Remember first, so an answer racing the reply's ack still finds it.
         self._approvals.setdefault(prompt.chat_id, []).append(pending)
-        footer = APPROVAL_FOOTER_ONCE if allow_once else APPROVAL_FOOTER_DENY_ONLY
+        footer = (
+            APPROVAL_FOOTER_ONCE
+            if allow_once
+            else APPROVAL_FOOTER_DENY_ONLY
+            if shown_whole
+            else APPROVAL_FOOTER_CUT
+        )
         result = await self._reply(prompt.chat_id, f"{prompt.text}\n\n{footer}")
         if not result.success:
             rendered = self._approvals.get(prompt.chat_id, [])

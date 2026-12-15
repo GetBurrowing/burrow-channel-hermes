@@ -564,6 +564,10 @@ request, only when the whole message is exactly `/approve`, `approve`,
   next time;
 - `/deny` / `deny` refuses it.
 
+The reply names the command that was answered ("Approved once: `rm -r …`").
+A command too long to appear whole in the prompt offers only `/deny`: nobody
+approves a command whose tail they could not read.
+
 Session and always are never available from Burrow: `/approve always` writes
 `command_allowlist` into config.yaml and `/approve session` would wave every
 later match through. `/approve` with any argument, a second line or text in

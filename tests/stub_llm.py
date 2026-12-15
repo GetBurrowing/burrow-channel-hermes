@@ -5,6 +5,11 @@ calls the model from worker threads with a synchronous client). Every chat
 request is recorded whole, so a test can read which ``model`` a turn asked for
 and exactly which messages it sent. Replies are canned; streaming and
 non-streaming requests are both answered.
+
+A user message containing ``[[terminal: <command>]]`` is answered with a
+``terminal`` tool call running ``<command>``, one call per marker, so a test
+can make Hermes flag a dangerous command; the follow-up request, which ends
+with the tool result, gets the canned text reply.
 """
 
 from __future__ import annotations
@@ -73,13 +78,13 @@ class StubLLM:
                     n = len(stub.requests)
                 text = f"stub reply {n}"
                 model = body.get("model") or ""
-                call = _tool_call(body, n)
+                calls = _tool_calls(body, n)
                 if body.get("stream"):
-                    self._stream(model, text, call)
+                    self._stream(model, text, calls)
                 else:
-                    self._json(200, _completion(model, text, call))
+                    self._json(200, _completion(model, text, calls))
 
-            def _stream(self, model: str, text: str, call: dict[str, Any] | None) -> None:
+            def _stream(self, model: str, text: str, calls: list[dict[str, Any]]) -> None:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -96,13 +101,13 @@ class StubLLM:
                             {
                                 "role": "assistant",
                                 "content": None,
-                                "tool_calls": [{"index": 0, **call}],
+                                "tool_calls": [{"index": i, **c} for i, c in enumerate(calls)],
                             },
                             None,
                         ),
                         ({}, "tool_calls"),
                     )
-                    if call
+                    if calls
                     else (({"role": "assistant", "content": text}, None), ({}, "stop"))
                 )
                 for delta, finish in steps:
@@ -149,26 +154,26 @@ class StubLLM:
         return [r for r in self.agent_turns() if marker in last_user_text(r)]
 
 
-def _tool_call(body: dict[str, Any], n: int) -> dict[str, Any] | None:
-    """A ``terminal`` tool call when the LAST message is a user message asking
-    for one; None otherwise (a tool result, or plain conversation)."""
+def _tool_calls(body: dict[str, Any], n: int) -> list[dict[str, Any]]:
+    """The ``terminal`` tool calls the LAST message asks for, when it is a user
+    message; none otherwise (a tool result, or plain conversation)."""
     messages = body.get("messages") or []
     if "tools" not in body or not messages or messages[-1].get("role") != "user":
-        return None
-    match = _TERMINAL.search(_text(messages[-1].get("content")))
-    if match is None:
-        return None
-    return {
-        "id": f"call_stub_{n}",
-        "type": "function",
-        "function": {"name": "terminal", "arguments": json.dumps({"command": match.group(1)})},
-    }
+        return []
+    return [
+        {
+            "id": f"call_stub_{n}_{i}",
+            "type": "function",
+            "function": {"name": "terminal", "arguments": json.dumps({"command": command})},
+        }
+        for i, command in enumerate(_TERMINAL.findall(_text(messages[-1].get("content"))))
+    ]
 
 
-def _completion(model: str, text: str, call: dict[str, Any] | None = None) -> dict[str, Any]:
+def _completion(model: str, text: str, calls: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     message: dict[str, Any] = (
-        {"role": "assistant", "content": None, "tool_calls": [call]}
-        if call
+        {"role": "assistant", "content": None, "tool_calls": calls}
+        if calls
         else {"role": "assistant", "content": text}
     )
     return {
@@ -180,7 +185,7 @@ def _completion(model: str, text: str, call: dict[str, Any] | None = None) -> di
             {
                 "index": 0,
                 "message": message,
-                "finish_reason": "tool_calls" if call else "stop",
+                "finish_reason": "tool_calls" if calls else "stop",
             }
         ],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
