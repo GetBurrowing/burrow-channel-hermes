@@ -15,11 +15,17 @@ Past the end, the last step repeats.
 ``Cut(s)`` streams ``s`` in a few deltas and then resets the connection with no
 finish chunk, as a dropped model connection does; every later request for that
 marker (Hermes's retries) is refused with HTTP 400, so Hermes gives up.
+
+A user message containing ``[[terminal: <command>]]`` is answered with a
+``terminal`` tool call running ``<command>``, one call per marker, so a test
+can make Hermes flag a dangerous command; the follow-up request, which ends
+with the tool result, gets the canned text reply.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import socket
 import struct
 import threading
@@ -27,6 +33,8 @@ import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+_TERMINAL = re.compile(r"\[\[terminal: (.+?)\]\]")
 
 
 @dataclass(frozen=True)
@@ -132,11 +140,14 @@ class StubLLM:
                     time.sleep(step.delay_s)
                 text = f"stub reply {n}"
                 model = body.get("model") or ""
-                if isinstance(step, Tools):
+                calls = _tool_calls(step, n) if isinstance(step, Tools) else []
+                if step is None:
+                    calls = _terminal_calls(body, n)
+                if calls:
                     if body.get("stream"):
-                        self._stream_tools(model, step, n)
+                        self._stream_tools(model, calls)
                     else:
-                        self._json(200, _tool_completion(model, step, n))
+                        self._json(200, _tool_completion(model, calls))
                     return
                 if isinstance(step, Text):
                     text = step.text
@@ -150,7 +161,7 @@ class StubLLM:
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 self.wfile.flush()
 
-            def _stream_tools(self, model: str, step: Tools, n: int) -> None:
+            def _stream_tools(self, model: str, tool_calls: list[dict[str, Any]]) -> None:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -161,7 +172,7 @@ class StubLLM:
                     "created": int(time.time()),
                     "model": model,
                 }
-                calls = [{"index": i, **call} for i, call in enumerate(_tool_calls(step, n))]
+                calls = [{"index": i, **call} for i, call in enumerate(tool_calls)]
                 for delta, finish in (
                     ({"role": "assistant", "content": None, "tool_calls": calls}, None),
                     ({}, "tool_calls"),
@@ -308,7 +319,23 @@ def _tool_calls(step: Tools, n: int) -> list[dict[str, Any]]:
     ]
 
 
-def _tool_completion(model: str, step: Tools, n: int) -> dict[str, Any]:
+def _terminal_calls(body: dict[str, Any], n: int) -> list[dict[str, Any]]:
+    """The ``terminal`` tool calls the LAST message asks for, when it is a user
+    message; none otherwise (a tool result, or plain conversation)."""
+    messages = body.get("messages") or []
+    if "tools" not in body or not messages or messages[-1].get("role") != "user":
+        return []
+    return [
+        {
+            "id": f"call_stub_{n}_{i}",
+            "type": "function",
+            "function": {"name": "terminal", "arguments": json.dumps({"command": command})},
+        }
+        for i, command in enumerate(_TERMINAL.findall(_text(messages[-1].get("content"))))
+    ]
+
+
+def _tool_completion(model: str, calls: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "id": "chatcmpl-stub",
         "object": "chat.completion",
@@ -320,7 +347,7 @@ def _tool_completion(model: str, step: Tools, n: int) -> dict[str, Any]:
                 "message": {
                     "role": "assistant",
                     "content": None,
-                    "tool_calls": _tool_calls(step, n),
+                    "tool_calls": calls,
                 },
                 "finish_reason": "tool_calls",
             }

@@ -18,6 +18,9 @@ Anything else is ``None`` and stays conversation: a different command
 (``/update``, ``/restart``, ``/approve``, ``/stop``, ...), a ``/new@bot``
 suffix, text before the command, a second line, and every other ``/model``
 flag (``--global``, ``--runtime``, ``--reasoning``, ``--refresh``, unknown).
+An exact ``/approve`` or ``/deny`` never comes here as a command: the adapter
+answers a pending dangerous-command approval with it directly, once or deny
+(adapter.py ``_approval_answer``).
 
 Why ``--session`` is appended. A plain ``/model <id>`` is session-scoped by
 default, but Hermes persists it to config.yaml with ``--global``, when the
