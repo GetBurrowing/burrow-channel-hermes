@@ -125,6 +125,24 @@ def slash_confirm_module():
     return slash_confirm
 
 
+def exec_approval_module():
+    """Hermes's dangerous-command approval queue, or None when this Hermes has none.
+
+    ``approval.gate`` at hermes-agent 1.0.3, ``tools.approval`` at fdec926e (the
+    new path is tried first). Used: ``resolve_gateway_approval`` (both),
+    ``resolve_gateway_approval_card`` (1.0.3 only: answers exactly the request the
+    prompt was rendered for, and refuses an approve while that request is still
+    Deny-only) and ``list_gateway_approvals`` (both: is it still pending)."""
+    try:
+        from approval import gate
+    except ImportError:
+        try:
+            from tools import approval as gate
+        except ImportError:  # pragma: no cover - both pinned Hermes trees have one
+            return None
+    return gate
+
+
 # The gateway platform key. Hermes keys sessions, `platform_toolsets.<key>`,
 # `platforms.<key>` and the model-visible "Source:"/"Platform:" lines on it
 # (title-cased: "Burrow"). v0.5.0 renamed it from the legacy key
@@ -247,6 +265,48 @@ CONFIRM_ANSWERS = {"approve": "once", "/approve": "once", "cancel": "cancel", "/
 CONFIRM_TIMEOUT_S = 300.0
 
 
+# The answers a trusted owner may type to a dangerous-command approval this
+# adapter rendered. ``approve``/``deny`` are the bare words Hermes's own flow
+# already takes as answers (gateway/run_busy.py ``_route_plaintext_approval_while_busy``).
+# Deliberately no ``session`` or ``always`` and no argument of any kind: from
+# Burrow a command is approved ONCE or not at all. ``always`` would add the
+# pattern to command_allowlist in config.yaml, ``session`` would wave every later
+# match through unseen, and Burrow never rewrites the user's config.yaml.
+APPROVAL_ANSWERS = {"/approve": "once", "approve": "once", "/deny": "deny", "deny": "deny"}
+# Words both prompts take. When a /new confirm and a dangerous-command approval
+# wait in the same chat at once, these resolve neither (see _classify).
+_AMBIGUOUS_ANSWERS = frozenset(CONFIRM_ANSWERS) & frozenset(APPROVAL_ANSWERS)
+APPROVAL_FOOTER_ONCE = (
+    "Reply `/approve` to run it once, or `/deny` to cancel. "
+    "From Burrow a command can only be approved once; session and always are not available."
+)
+APPROVAL_FOOTER_DENY_ONLY = "Reply `/deny` to cancel. This one cannot be approved from Burrow."
+AMBIGUOUS_TEXT = (
+    "Two confirmations are waiting here: a session reset and a flagged command. "
+    "Reply `cancel` to drop the reset, or `/deny` to refuse the command, then answer the other."
+)
+
+
+@dataclass
+class _PendingApproval:
+    """A dangerous-command approval this adapter rendered (``_send_exec_approval_prompt``)."""
+
+    session_key: str
+    request_id: str | None  # Hermes 1.0.3 names the request; fdec926e does not
+    allow_once: bool  # False when Hermes offered Deny only
+
+
+@dataclass
+class _ApprovalAnswer:
+    """A trusted owner's ``/approve`` or ``/deny``, resolved by _on_attention."""
+
+    chat_id: str
+    pending: _PendingApproval | None  # None: ambiguous, or approve on a Deny-only prompt
+    choice: str
+    reply_to: str | None
+    notice: str | None = None
+
+
 @dataclass
 class _PendingConfirm:
     session_key: str
@@ -365,6 +425,9 @@ class BurrowAdapter(BasePlatformAdapter):
         # still waiting on (send_slash_confirm). One per chat: a newer prompt
         # supersedes the older one, as Hermes's own registry does per session.
         self._confirms: dict[str, _PendingConfirm] = {}
+        # chat_id -> the dangerous-command approvals this adapter rendered
+        # there, oldest first. Liveness is read from Hermes's queue each time.
+        self._approvals: dict[str, list[_PendingApproval]] = {}
         self.client: BurrowClient | None = None
 
     @property
@@ -482,11 +545,8 @@ class BurrowAdapter(BasePlatformAdapter):
         test); the whole body is exactly approve, /approve, cancel or /cancel.
         Anything else (another author, ``always``, other text) is None and the
         message takes the normal path."""
-        pending = self._confirms.get(chat_id)
+        pending = self._live_confirm(chat_id)
         if pending is None:
-            return None
-        if time.time() - pending.created_at > _confirm_timeout():
-            self._confirms.pop(chat_id, None)
             return None
         if not self.is_trusted_author(att):
             return None
@@ -497,13 +557,79 @@ class BurrowAdapter(BasePlatformAdapter):
             chat_id=chat_id, pending=pending, choice=choice, reply_to=att.ids.get("message_id")
         )
 
+    def _live_approval(self, chat_id: str) -> _PendingApproval | None:
+        """The oldest approval rendered in this chat that Hermes still holds.
+        Answered, timed-out and withdrawn ones are dropped on the way."""
+        rendered = self._approvals.get(chat_id)
+        if not rendered:
+            return None
+        module = exec_approval_module()
+        live: list[_PendingApproval] = []
+        for pending in rendered:
+            try:
+                queued = module.list_gateway_approvals(pending.session_key) if module else []
+            except Exception:  # noqa: BLE001 - unknown state reads as not pending
+                queued = []
+            if pending.request_id is None:
+                alive = bool(queued)
+            else:
+                alive = any(d.get("request_id") == pending.request_id for d in queued)
+            if alive:
+                live.append(pending)
+        if live:
+            self._approvals[chat_id] = live
+        else:
+            self._approvals.pop(chat_id, None)
+        return live[0] if live else None
+
+    def _approval_answer(self, att: Attention, chat_id: str) -> _ApprovalAnswer | None:
+        """A trusted owner's exact ``/approve``/``approve``/``/deny``/``deny`` to an
+        approval this adapter rendered here, or None (the message then takes the
+        normal path: ``/approve always`` and friends become owner conversation).
+
+        Crossing with the /new confirm: ``approve`` and ``/approve`` are also
+        confirm answers. With only one of the two pending, the word answers that
+        one (as Hermes does: its confirm takes ``/approve``, and a pending
+        approval wins only because it blocks the turn). With BOTH pending it
+        answers neither, and the owner is told to clear one first, so an
+        ``approve`` meant for /new can never run a flagged command."""
+        if not self.is_trusted_author(att):
+            return None
+        text = att.body.strip()
+        if len(text.splitlines()) != 1:
+            return None
+        word = text.lower()
+        choice = APPROVAL_ANSWERS.get(word)
+        if choice is None:
+            return None
+        pending = self._live_approval(chat_id)
+        if pending is None:
+            return None
+        reply_to = att.ids.get("message_id")
+        if word in _AMBIGUOUS_ANSWERS and self._live_confirm(chat_id) is not None:
+            return _ApprovalAnswer(chat_id, None, choice, reply_to, notice=AMBIGUOUS_TEXT)
+        if choice == "once" and not pending.allow_once:
+            return _ApprovalAnswer(
+                chat_id, None, choice, reply_to, notice=APPROVAL_FOOTER_DENY_ONLY
+            )
+        return _ApprovalAnswer(chat_id, pending, choice, reply_to)
+
+    def _live_confirm(self, chat_id: str) -> _PendingConfirm | None:
+        pending = self._confirms.get(chat_id)
+        if pending is not None and time.time() - pending.created_at > _confirm_timeout():
+            self._confirms.pop(chat_id, None)
+            return None
+        return pending
+
     def build_event(self, payload: dict[str, Any]) -> MessageEvent | None:
         """One attention payload -> one MessageEvent, or None when dropped (or
         when it answers a pending confirm, which ``_on_attention`` resolves)."""
         result = self._classify(payload)
         return result if isinstance(result, MessageEvent) else None
 
-    def _classify(self, payload: dict[str, Any]) -> MessageEvent | _ConfirmAnswer | None:
+    def _classify(
+        self, payload: dict[str, Any]
+    ) -> MessageEvent | _ConfirmAnswer | _ApprovalAnswer | None:
         att = parse_attention(payload)
         if not att.actionable:
             self._log.debug("dropping content-less attention (reason=%s)", att.ids.get("reason"))
@@ -521,6 +647,12 @@ class BurrowAdapter(BasePlatformAdapter):
         # rendered: resolved directly through Hermes's slash_confirm, never
         # turned into a gateway-control event (``/approve`` with the flag set
         # would also approve a pending dangerous command).
+        # A trusted owner's exact /approve or /deny for a dangerous command
+        # this adapter rendered: resolved ONCE (or denied) directly in Hermes's
+        # approval queue, never as a gateway-control event. Checked first, so
+        # with both prompts pending ``approve`` lands here and resolves neither.
+        if att.has_message and (approval := self._approval_answer(att, chat_id)) is not None:
+            return approval
         if att.has_message and (answer := self._confirm_answer(att, chat_id)) is not None:
             return answer
         space = self._spaces.get(chat_id, {})
@@ -588,6 +720,8 @@ class BurrowAdapter(BasePlatformAdapter):
         result = self._classify(payload)
         if isinstance(result, _ConfirmAnswer):
             await self._resolve_confirm(result)
+        elif isinstance(result, _ApprovalAnswer):
+            await self._resolve_approval(result)
         elif result is not None:
             await self.handle_message(result)
 
@@ -607,6 +741,40 @@ class BurrowAdapter(BasePlatformAdapter):
                 text = "That confirmation could not be completed."
         if text is None:
             text = "That confirmation has expired or was replaced; nothing was changed."
+        if text and self._usable(answer.chat_id) is None:
+            await self._reply(answer.chat_id, text, _reply_extras(answer.reply_to))
+
+    async def _resolve_approval(self, answer: _ApprovalAnswer) -> None:
+        """Answer one dangerous-command approval in Hermes's queue, ONCE or deny,
+        and post the outcome. The choice is only ever ``once`` or ``deny``."""
+        pending = answer.pending
+        text = answer.notice
+        if pending is not None and answer.choice not in ("once", "deny"):
+            pending, text = None, None  # never reached: APPROVAL_ANSWERS has no other choice
+        if pending is not None:
+            rendered = self._approvals.get(answer.chat_id, [])
+            if pending in rendered:
+                rendered.remove(pending)
+            module = exec_approval_module()
+            count = 0
+            try:
+                card = getattr(module, "resolve_gateway_approval_card", None)
+                if card is not None and pending.request_id:
+                    count = card(pending.session_key, answer.choice, pending.request_id)
+                elif module is not None:
+                    count = module.resolve_gateway_approval(
+                        pending.session_key, answer.choice, request_id=pending.request_id
+                    )
+            except Exception as exc:  # noqa: BLE001 - reported to the chat, never raised
+                self._log.warning("Burrow: approval resolve failed: %s", type(exc).__name__)
+            if not count:
+                text = "That approval has expired or was already answered; nothing was run."
+            elif answer.choice == "once":
+                text = "Approved once."
+            else:
+                text = "Denied; it will not run."
+            if count:
+                self.resume_typing_for_chat(answer.chat_id)
         if text and self._usable(answer.chat_id) is None:
             await self._reply(answer.chat_id, text, _reply_extras(answer.reply_to))
 
@@ -711,6 +879,34 @@ class BurrowAdapter(BasePlatformAdapter):
             self._confirms[chat_id] = _PendingConfirm(
                 session_key=str(session_key), confirm_id=str(confirm_id), created_at=time.time()
             )
+        return result
+
+    async def _send_exec_approval_prompt(self, prompt) -> SendResult:
+        """Render Hermes's dangerous-command approval (its native hook for button
+        platforms; ``BasePlatformAdapter.send_exec_approval`` builds ``prompt``).
+
+        Hermes's text (header, the command, why it was flagged, the deadline) is
+        kept; the footer offers ``/approve`` (once) and ``/deny`` only, whatever
+        ``prompt.actions`` lists, because session and always cannot be answered
+        from Burrow. When Hermes offered Deny only (1.0.3: the command could not
+        be shown whole), only ``/deny`` is offered and an approve is refused.
+        A trusted owner's answer is resolved by ``_approval_answer``."""
+        if (problem := self._usable(prompt.chat_id)) is not None:
+            return problem
+        allow_once = any(choice == "once" for _label, choice, _style in prompt.actions)
+        pending = _PendingApproval(
+            session_key=str(prompt.session_key),
+            request_id=getattr(prompt, "request_id", None),
+            allow_once=allow_once,
+        )
+        # Remember first, so an answer racing the reply's ack still finds it.
+        self._approvals.setdefault(prompt.chat_id, []).append(pending)
+        footer = APPROVAL_FOOTER_ONCE if allow_once else APPROVAL_FOOTER_DENY_ONLY
+        result = await self._reply(prompt.chat_id, f"{prompt.text}\n\n{footer}")
+        if not result.success:
+            rendered = self._approvals.get(prompt.chat_id, [])
+            if pending in rendered:
+                rendered.remove(pending)
         return result
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:

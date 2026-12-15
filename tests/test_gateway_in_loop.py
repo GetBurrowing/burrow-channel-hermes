@@ -24,7 +24,13 @@ What is shown, on each pinned Hermes:
   message with no author_user_id change neither the session nor the model,
   and reach the model as conversation inside the nonce envelope; a
   same-named user's ``approve`` does not resolve the owner's confirm;
-- the owner's ``always`` does not resolve the confirm and writes nothing.
+- the owner's ``always`` does not resolve the confirm and writes nothing;
+- a dangerous command (a real ``terminal`` call Hermes flags): owner
+  ``/approve`` runs it once and the identical command asks again; ``/deny``
+  and ``deny`` do not run it; ``/approve always``, ``/approve session`` and
+  every other non-exact ``/approve`` resolve nothing, the approval times out
+  and config.yaml's bytes never change; non-owners' ``/approve`` resolves
+  nothing; with a /new confirm also pending, ``approve`` answers neither.
 """
 
 from __future__ import annotations
@@ -57,6 +63,7 @@ TOKEN = "tok-in-loop-SENTINEL"
 DM = "sp-dm-one"
 DM2 = "sp-dm-two"
 TURN_TIMEOUT = 45.0
+APPROVAL_TIMEOUT = 6
 
 AUTHORS: dict[str, dict[str, Any]] = {
     "owner": {"author": OWNER_NAME, "author_type": "user", "author_user_id": OWNER},
@@ -75,7 +82,7 @@ class _Ctx:
         return entry
 
 
-def _config_yaml(base_url: str, *, with_default: bool) -> str:
+def _config_yaml(base_url: str, *, with_default: bool, approval_timeout: int | None = None) -> str:
     model = (
         f"model:\n  default: model-a\n  provider: custom\n  base_url: {base_url}\n"
         "  api_key: stub-key\n"
@@ -93,6 +100,14 @@ def _config_yaml(base_url: str, *, with_default: bool) -> str:
         # An existing user: Hermes records its first-message onboarding offer
         # in config.yaml itself, which would move the bytes on turn one.
         + "onboarding:\n  seen:\n    profile_build_offered: true\n"
+        # Manual approvals: a flagged command always asks a human (the shipped
+        # default, smart, first asks a guardian model). A short timeout so a
+        # refused answer is seen to time out.
+        + (
+            f"approvals:\n  mode: manual\n  timeout: {approval_timeout}\n"
+            if approval_timeout
+            else ""
+        )
     )
 
 
@@ -127,9 +142,8 @@ class Rig:
 
         await asyncio.wait_for(until(), TURN_TIMEOUT)
 
-    async def say(self, text: str, who: str = "owner", space: str = DM) -> list[str]:
-        """Deliver one message from ``who`` and return the replies it produced."""
-        before = len(self.replies())
+    async def send(self, text: str, who: str = "owner", space: str = DM) -> None:
+        """Deliver one message from ``who`` and return at once."""
         await self.fake.push(
             "attention",
             {
@@ -142,6 +156,21 @@ class Rig:
                 "message": {"content": text, **AUTHORS[who]},
             },
         )
+
+    async def ask(self, text: str, until, who: str = "owner", space: str = DM) -> list[str]:
+        """Deliver one message and wait (not for idle: a turn blocked on an
+        approval stays active) until a reply satisfies ``until``."""
+        before = len(self.replies())
+        await self.send(text, who=who, space=space)
+        await self.fake.wait_for(
+            lambda: any(until(r) for r in self.replies()[before:]), timeout=TURN_TIMEOUT
+        )
+        return self.replies()[before:]
+
+    async def say(self, text: str, who: str = "owner", space: str = DM) -> list[str]:
+        """Deliver one message from ``who`` and return the replies it produced."""
+        before = len(self.replies())
+        await self.send(text, who=who, space=space)
         await self.fake.wait_for(
             lambda: len(self.fake.events("reply")) > before, timeout=TURN_TIMEOUT
         )
@@ -151,7 +180,9 @@ class Rig:
         return self.replies()[before:]
 
 
-async def _rig(tmp_path: Path, monkeypatch, *, with_default: bool = True):
+async def _rig(
+    tmp_path: Path, monkeypatch, *, with_default: bool = True, approval_timeout: int | None = None
+):
     home = tmp_path / "hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -181,7 +212,9 @@ async def _rig(tmp_path: Path, monkeypatch, *, with_default: bool = True):
         monkeypatch.delenv(name, raising=False)
     with StubLLM(["model-a", "model-b"]) as llm:
         config_path = home / "config.yaml"
-        config_path.write_text(_config_yaml(llm.base_url, with_default=with_default))
+        config_path.write_text(
+            _config_yaml(llm.base_url, with_default=with_default, approval_timeout=approval_timeout)
+        )
         async with FakePhoenix() as fake:
             fake.replies["reply"] = ("ok", {})
             monkeypatch.setenv("BURROW_URL", fake.url)
@@ -227,6 +260,12 @@ async def _rig(tmp_path: Path, monkeypatch, *, with_default: bool = True):
 @pytest.fixture
 async def rig(tmp_path, monkeypatch):
     async for r in _rig(tmp_path, monkeypatch):
+        yield r
+
+
+@pytest.fixture
+async def rig_approvals(tmp_path, monkeypatch):
+    async for r in _rig(tmp_path, monkeypatch, approval_timeout=APPROVAL_TIMEOUT):
         yield r
 
 
@@ -436,3 +475,172 @@ async def test_owner_refused_commands_stay_conversation(rig):
     (req,) = rig.llm.turns("owner after")
     assert req["model"] == "model-a"
     assert rig.config_sha() == sha
+
+
+# ── dangerous-command approval: owner /approve (once) and /deny ──────────
+
+
+def _is_approval_prompt(text: str) -> bool:
+    return "`/approve` to run it once" in text or "This one cannot be approved" in text
+
+
+def _flag(victim: Path) -> str:
+    """An owner message whose turn makes ONE terminal call Hermes flags
+    (``rm -r`` on an absolute path: "delete in root path")."""
+    return f"[[terminal: rm -r {victim}]]"
+
+
+def _victim(tmp_path: Path) -> Path:
+    victim = tmp_path / "victim"
+    victim.mkdir(exist_ok=True)
+    return victim
+
+
+async def _timed_out(rig: Rig) -> None:
+    """Wait out the approval deadline and the turn it blocked."""
+    await asyncio.sleep(APPROVAL_TIMEOUT + 1)
+    await rig.idle()
+    await asyncio.sleep(0.3)
+
+
+async def test_owner_approve_runs_once_and_the_next_one_asks_again(rig_approvals, tmp_path):
+    rig = rig_approvals
+    sha = rig.config_sha()
+    victim = _victim(tmp_path)
+    prompt = await rig.ask(_flag(victim), _is_approval_prompt)
+    (text,) = [r for r in prompt if _is_approval_prompt(r)]
+    assert str(victim) in text
+    # Only once and deny are offered.
+    assert "/approve session" not in text and "/approve always" not in text
+    assert victim.exists()  # nothing runs before the answer
+
+    done = await rig.say("/approve")
+    assert done[0] == "Approved once.", done
+    assert not victim.exists()
+
+    # The SAME flagged command again: approve-once granted nothing beyond that
+    # one run, so Hermes asks again (session scope would run it unasked).
+    victim.mkdir()
+    again = await rig.ask(_flag(victim), _is_approval_prompt)
+    assert any(_is_approval_prompt(r) for r in again), again
+    assert victim.exists()
+    await rig.say("/deny")
+    assert victim.exists()
+    assert rig.config_sha() == sha
+
+
+@pytest.mark.parametrize("word", ["/deny", "deny"])
+async def test_owner_deny_does_not_run_it(rig_approvals, tmp_path, word):
+    rig = rig_approvals
+    sha = rig.config_sha()
+    victim = _victim(tmp_path)
+    await rig.ask(_flag(victim), _is_approval_prompt)
+    done = await rig.say(word)
+    assert done[0] == "Denied; it will not run.", done
+    assert victim.exists()
+    assert rig.config_sha() == sha
+
+
+async def test_owner_bare_approve_runs_it_once(rig_approvals, tmp_path):
+    """Hermes's own flow takes the bare word ``approve`` as an answer."""
+    rig = rig_approvals
+    victim = _victim(tmp_path)
+    await rig.ask(_flag(victim), _is_approval_prompt)
+    done = await rig.say("approve")
+    assert done[0] == "Approved once.", done
+    assert not victim.exists()
+
+
+REFUSED_APPROVALS = [
+    "/approve always",
+    "/approve session",
+    "/approve once",
+    "/approve all",
+    "/approve \u2014always",
+    "/approve\nalways",
+    "ok /approve",
+]
+
+
+@pytest.mark.parametrize("text", REFUSED_APPROVALS)
+async def test_owner_approve_with_anything_more_is_refused(rig_approvals, tmp_path, text):
+    """``/approve always`` would write command_allowlist into config.yaml and
+    ``/approve session`` would wave the pattern through for the session. Every
+    ``/approve`` that is not exact resolves nothing: the approval times out,
+    the command does not run, config.yaml's bytes never move, and the same
+    command asks again afterwards."""
+    rig = rig_approvals
+    sha = rig.config_sha()
+    victim = _victim(tmp_path)
+    await rig.ask(_flag(victim), _is_approval_prompt)
+    before = len(rig.replies())
+    await rig.send(text)
+    await _timed_out(rig)
+    assert victim.exists()
+    after = rig.replies()[before:]
+    assert any("timed out" in r for r in after), after
+    assert not any(r.startswith("Approved") for r in after)
+    assert rig.config_sha() == sha
+    assert "command_allowlist" not in rig.config_path.read_text()
+    # Not a command to Hermes: it reached the model as owner conversation
+    # (owner framing, not the untrusted envelope) once the turn ended.
+    (req,) = rig.llm.turns(text)
+    assert not _wrapped(last_user_text(req))
+    # No session or permanent grant: the same command asks again.
+    again = await rig.ask(_flag(victim), _is_approval_prompt)
+    assert any(_is_approval_prompt(r) for r in again), again
+    await rig.say("/deny")
+    assert victim.exists()
+    assert rig.config_sha() == sha
+
+
+@pytest.mark.parametrize("who", NON_OWNERS)
+async def test_non_owner_approve_does_not_resolve_it(rig_approvals, tmp_path, who):
+    rig = rig_approvals
+    sha = rig.config_sha()
+    victim = _victim(tmp_path)
+    await rig.ask(_flag(victim), _is_approval_prompt)
+    before = len(rig.replies())
+    await rig.send("/approve", who=who)
+    await rig.send("approve", who=who)
+    await _timed_out(rig)
+    assert victim.exists()
+    after = rig.replies()[before:]
+    assert any("timed out" in r for r in after), after
+    assert not any(r.startswith("Approved") for r in after)
+    assert rig.config_sha() == sha
+
+
+async def test_approve_with_a_new_confirm_pending_answers_the_confirm(rig_approvals, tmp_path):
+    """With only the /new confirm pending, ``/approve`` answers it (as Hermes's
+    own confirm does) and runs nothing else."""
+    rig = rig_approvals
+    sid, _ = await _warm(rig)
+    assert _is_confirm_prompt((await rig.say("/new"))[0])
+    await rig.say("/approve")
+    assert rig.session_id() != sid
+    assert not rig.adapter._approvals
+
+
+async def test_approve_with_both_prompts_pending_answers_neither(rig_approvals, tmp_path):
+    """A /new confirm and a flagged command waiting in the same chat:
+    ``approve`` and ``/approve`` answer NEITHER (the owner is told to clear one
+    first), so an approve meant for /new never runs the command. ``cancel``
+    answers only the confirm and ``/deny`` only the command."""
+    rig = rig_approvals
+    sid, _ = await _warm(rig)
+    victim = _victim(tmp_path)
+    assert _is_confirm_prompt((await rig.say("/new"))[0])
+    await rig.ask(_flag(victim), _is_approval_prompt)
+    assert rig.adapter._live_confirm(DM) is not None
+    assert rig.adapter._live_approval(DM) is not None
+    for word in ("approve", "/approve"):
+        (notice,) = await rig.ask(word, lambda r: r.startswith("Two confirmations"))
+        assert victim.exists()
+        assert rig.session_id() == sid
+    await rig.ask("cancel", lambda r: True)
+    assert rig.session_id() == sid
+    done = await rig.say("/approve")
+    assert done[0] == "Approved once.", done
+    assert not victim.exists()
+    assert rig.session_id() == sid
