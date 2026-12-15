@@ -16,8 +16,8 @@ What is shown, on each pinned Hermes:
   for ``/new`` or ``approve``;
 - owner ``/model model-b``: the next turn in THAT chat asks for model-b,
   another chat still asks for model-a, and config.yaml's bytes never change
-  (also with a config that has no model.default, where Hermes would otherwise
-  persist the first pick);
+  (also with a config that has neither model.default nor model.provider,
+  where Hermes would otherwise persist the first pick);
 - ``/new`` and ``/reset`` take the rest of the line as a session NAME, so
   ``/new --global`` and ``/reset --yes`` still ask first and write nothing;
 - the same texts from an untrusted user, an agent, a same-named user and a
@@ -80,7 +80,9 @@ def _config_yaml(base_url: str, *, with_default: bool) -> str:
         f"model:\n  default: model-a\n  provider: custom\n  base_url: {base_url}\n"
         "  api_key: stub-key\n"
         if with_default
-        else f"model:\n  provider: custom\n  base_url: {base_url}\n  api_key: stub-key\n"
+        # Neither model.default NOR model.provider: Hermes's persist-on-first-pick
+        # rule only fires when both are absent.
+        else f"model:\n  base_url: {base_url}\n  api_key: stub-key\n"
     )
     # A commented block, as a user's file has; its bytes are what must not move.
     return (
@@ -381,11 +383,23 @@ async def test_owner_model_switch_is_per_chat_and_never_persists(rig):
 
 
 async def test_model_switch_without_a_default_does_not_persist(rig_no_default):
-    """Hermes persists the first pick when config.yaml has no model.default;
-    the relayed switch is forced session-scoped, so the file never moves."""
+    """Hermes persists the first pick when config.yaml has neither
+    model.default nor model.provider; the relayed switch is forced
+    session-scoped, so the file never moves."""
+    from hermes_cli.config import load_config
+    from hermes_cli.model_switch import resolve_persist_behavior
+
     rig = rig_no_default
+    # Positive control: on this config Hermes's own rule WOULD persist the
+    # switch the owner sends (plain, and with the --provider it names), so the
+    # unchanged bytes below are the adapter's doing, not Hermes declining.
+    # The rule reads THIS rig's config.yaml, not a default.
+    assert load_config()["model"]["base_url"] == rig.llm.base_url
+    assert resolve_persist_behavior(False, False) is True
+    assert resolve_persist_behavior(False, False, explicit_provider="custom") is True
     sha = rig.config_sha()
-    await rig.say("/model model-b")
+    # No provider in config.yaml to resolve against, so the owner names it.
+    await rig.say("/model model-b --provider custom")
     await rig.say("after switch")
     (req,) = rig.llm.turns("after switch")
     assert req["model"] == "model-b"
