@@ -129,6 +129,21 @@ async def test_stopped_half_answer_posts_with_note(srig, variant):
     assert sum(STOPPED_NOTE in r for r in replies) == 1
 
 
+@pytest.mark.parametrize("variant", ["backticks", "tildes"])
+async def test_status_line_does_not_overtake_the_stopped_partial(srig, variant):
+    """Row ORDER. Some Hermes versions send a "❌ ... rejected" status line
+    (``_send_or_update_status_coro``, a non-final send) after sealing the
+    stopped partial and before the final response. The held partial still
+    lands first: the chat reads half-answer, then Hermes's messages."""
+    partial = PARTIALS[variant].rstrip()
+    replies, _chunks = await _turn(srig, f"please cut-{variant}")
+    (row,) = [r for r in replies if partial in r]
+    status_rows = [i for i, r in enumerate(replies) if r.startswith("❌")]
+    assert replies.index(row) == 0, ("a Hermes row landed before the half-answer", replies)
+    assert all(i > replies.index(row) for i in status_rows), replies
+    assert len(replies) >= 2, replies
+
+
 async def test_no_answer_turn_closes_bubble(srig):
     replies, chunks = await _turn(srig, "please cut-after-tool")
     assert chunks, "the step bubble was never shown"

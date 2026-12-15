@@ -101,7 +101,7 @@ def short_command_span(command: str) -> str | None:
     inline code span, cut BEFORE the closing backtick. A command holding a
     backtick gets a double-backtick span with padding spaces. None when
     nothing is left."""
-    short = step_line(command)
+    short = step_line(command, balance=False)
     if short is None:
         return None
     if "`" in short:

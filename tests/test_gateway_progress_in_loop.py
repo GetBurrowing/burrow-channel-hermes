@@ -51,6 +51,8 @@ EMOJI_ANSWERS = {
     ),
 }
 
+TERMINAL_ANSWER = "Both commands ran and printed what they were asked to."
+
 
 def _scripts(tmp_path) -> dict:
     one = tmp_path / "notes-one.txt"
@@ -65,6 +67,11 @@ def _scripts(tmp_path) -> dict:
         ]
     }
     scripts.update({marker: [Text(answer)] for marker, answer in EMOJI_ANSWERS.items()})
+    scripts["please run the commands"] = [
+        Tools([("terminal", {"command": "echo first-step"})]),
+        Tools([("terminal", {"command": "echo second-step"})]),
+        Text(TERMINAL_ANSWER),
+    ]
     return scripts
 
 
@@ -217,3 +224,24 @@ async def test_progress_never_persisted_with_interim_messages_and_streaming_off(
         assert steps, chunks
         step_chunk = steps[0]["chunk_id"]
         assert [c["done"] for c in chunks if c["chunk_id"] == step_chunk].count(True) == 1
+
+
+async def test_terminal_step_shows_the_command_not_a_fence(prig):
+    """The adapter declares code-block support, so Hermes renders a terminal
+    step as a header plus a fenced command ("💻 terminal", "```", "<cmd>",
+    "```"), and drops the header on a terminal call that follows another one.
+    The step shown is that entry's header and first command line: never a
+    fence, never more than one line."""
+    replies, chunks = await _turn(prig, "please run the commands")
+    assert replies == [TERMINAL_ANSWER], (prig.config_name, replies)
+    steps = [c for c in chunks if not c["done"] and not TERMINAL_ANSWER.startswith(c["text"])]
+    assert steps, (prig.config_name, chunks)
+    for step in steps:
+        text = step["text"]
+        assert text.strip().strip("`~") != "", ("a bare fence is shown", text)
+        assert "```" not in text and "\n" not in text and len(text) <= 60, text
+        assert "terminal" in text, text
+    assert any("echo first-step" in s["text"] for s in steps), steps
+    # The second call, whose header Hermes dropped, still reads as a terminal step.
+    assert "echo second-step" in steps[-1]["text"] and "terminal" in steps[-1]["text"]
+    assert not any("echo" in r for r in prig.replies())

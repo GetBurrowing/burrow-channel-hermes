@@ -344,3 +344,13 @@ def test_drift_wording_comes_from_hermes_where_it_has_a_catalog():
     words = notices.wording()
     for piece, literal in FDEC_WORDING.items():
         assert literal in words[piece]
+
+
+def test_a_finished_bubble_cut_inside_its_span_shows_no_dangling_backtick():
+    """Stage 4: the 60-character cut used to leave the span's opening backtick
+    alone in the plain-text bubble."""
+    text = "✅ Background task finished — `sh /tmp/job-files-abcdefgh/fake-job.sh --flag` (5s)"
+    notice = reshape(text)
+    assert notice.kind == "temporary"
+    assert notice.text.count("`") % 2 == 0, notice.text
+    assert len(notice.text) <= 60 and notice.text.startswith("✅ Background task finished — ")

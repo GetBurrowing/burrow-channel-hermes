@@ -92,7 +92,7 @@ import sys
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -128,7 +128,7 @@ from .envelope import frame_trusted, wrap_untrusted
 from .inbound import Attention, parse_attention
 from .notices import Notice, reshape
 from .redact import RedactingLogger
-from .steps import step_line, stopped_message
+from .steps import hide_partial_fence, last_progress_entry, step_line, stopped_message
 
 logger = logging.getLogger(__name__)
 
@@ -423,6 +423,13 @@ class _StepStream:
     final_text: str | None = None
     # Hermes's turn-end stop_typing was seen and no frame came after it.
     turn_ended: bool = False
+    # The last terminal header seen ("💻 terminal"): Hermes drops it from a
+    # terminal call that follows another one.
+    step_header: str | None = None
+    # Plain non-final sends (a status line, commentary) waiting behind this
+    # stream's answer, so they never overtake it (see ``_plain_send``).
+    queued: list[tuple[str, dict[str, str] | None]] = field(default_factory=list)
+    queue_timer: asyncio.Task | None = None
 
 
 # How Hermes joins answer text and progress lines in one native frame
@@ -447,6 +454,10 @@ CALLER_SEARCH_DEPTH = 12
 # After the turn-end stop_typing, how long a stream waits for Hermes's final
 # send before it is settled (measured: that send lands within ~20 ms).
 TURN_END_GRACE_S = 1.5
+# How long a non-final send waits behind an answer that is still streaming for
+# Hermes to seal it (measured: a stopped turn's status line comes ~60 ms before
+# the finalize frame). Then it posts, unless the answer was sealed meanwhile.
+STATUS_HOLD_S = 1.5
 # A finalized answer is persisted at the latest this long after its finalize
 # frame, even when no turn-end signal arrives.
 FINAL_HOLD_CAP_S = 5.0
@@ -629,11 +640,6 @@ def _strip_cursor(text: str, cursor: str) -> str:
 
 def _answer_stem(text: str) -> str:
     return _undo_display_close(text.rstrip()).rstrip()
-
-
-def _last_line(text: str) -> str:
-    lines = text.splitlines()
-    return lines[-1] if lines else ""
 
 
 # A Burrow message id is a canonical UUID. Hermes passes ``reply_to`` from the
@@ -1199,7 +1205,8 @@ class BurrowAdapter(BasePlatformAdapter):
         """One step line replaces the bubble, unless answer text was shown."""
         if stream.has_answer or stream.closed:
             return
-        line = step_line(_last_line(raw))
+        entry, stream.step_header = last_progress_entry(raw, stream.step_header)
+        line = step_line(entry)
         if line is not None:
             self._show(chat_id, stream, line)
 
@@ -1291,6 +1298,19 @@ class BurrowAdapter(BasePlatformAdapter):
                 )
         if self._usable(chat_id) is None:
             self._close_bubble(chat_id, stream)
+        await self._drain(chat_id, stream)
+
+    async def _drain(self, chat_id: str, stream: _StepStream) -> None:
+        """Post the sends queued behind a held answer, in arrival order, now
+        that the answer has landed (or Hermes has delivered it itself)."""
+        if stream.queue_timer is not None:
+            stream.queue_timer.cancel()
+            stream.queue_timer = None
+        queued, stream.queued = stream.queued, []
+        for text, extras in queued:
+            result = await self._reply(chat_id, text, extras)
+            if not result.success:
+                self._log.warning("Burrow: a message held behind an answer could not be posted")
 
     def _retire(self, key: Any, stream: _StepStream) -> None:
         """Close a stream whose answer Hermes is posting itself (no persist)."""
@@ -1327,12 +1347,16 @@ class BurrowAdapter(BasePlatformAdapter):
         if text.rstrip() in (answer.rstrip(), stem) or _answer_stem(text) == stem:
             # Hermes's fallback final repeats the streamed answer: one row.
             self._retire(key, stream)
-            return await self._reply(chat_id, text, extras or stream.reply_extras)
+            result = await self._reply(chat_id, text, extras or stream.reply_extras)
+            await self._drain(chat_id, stream)
+            return result
         if stem and text.startswith(stem) and text[len(stem) :].strip():
             if not held or not final:
                 # The full answer after Hermes left the native lane: one row.
                 self._retire(key, stream)
-                return await self._reply(chat_id, text, extras or stream.reply_extras)
+                result = await self._reply(chat_id, text, extras or stream.reply_extras)
+                await self._drain(chat_id, stream)
+                return result
             # Hermes sealed the stopped partial, then sends partial + its own
             # error: the partial posts once with the note, the error after it.
             stream.final_text, stream.answer_raw = None, stem
@@ -1340,10 +1364,29 @@ class BurrowAdapter(BasePlatformAdapter):
             return await self._reply(chat_id, text[len(stem) :].lstrip("\n"), extras)
         # Something else is the final: a held answer posts as it is, an
         # unfinalized one as a stopped half-answer; then the send, as usual.
-        # A send that is not final (a status line, commentary) leaves it open.
         if final:
             await self._settle(key, stream, stopped=True)
-        return None
+            return None
+        # A send that is not final (a status line, commentary) never ends the
+        # stream, but it waits behind the answer so it cannot overtake it:
+        # - answer HELD (finalized, turn not over): until the stream settles;
+        #   only the turn's end tells a finished answer from a stopped partial,
+        #   and the answer (with the note if stopped) posts first either way;
+        # - answer still streaming: until Hermes seals it (then as above), or
+        #   the stream shows it is live (another interim frame), or
+        #   STATUS_HOLD_S passes. A stopped turn's status line comes just
+        #   before Hermes seals the partial; a live one is held up at most
+        #   STATUS_HOLD_S.
+        stream.queued.append((text, extras))
+        if not held and stream.queue_timer is None:
+            stream.queue_timer = asyncio.ensure_future(self._release_queued(key, stream))
+        return SendResult(success=True, message_id=None)
+
+    async def _release_queued(self, key: Any, stream: _StepStream) -> None:
+        await asyncio.sleep(STATUS_HOLD_S)
+        stream.queue_timer = None
+        if stream.final_text is None and not stream.closed:
+            await self._drain(key[0], stream)
 
     async def _recent_duplicate(
         self, chat_id: str, text: str, extras: dict[str, str] | None
@@ -1376,6 +1419,7 @@ class BurrowAdapter(BasePlatformAdapter):
                 await self._reply(key[0], stream.final_text, stream.reply_extras)
             if stream.shown is not None:
                 await self._push_done(key[0], stream.chunk_id, stream.shown)
+            await self._drain(key[0], stream)
         for stream in self._streams.values():
             if not stream.finalized:
                 stream.finalized = True
@@ -1468,6 +1512,10 @@ class BurrowAdapter(BasePlatformAdapter):
             else:
                 self._arm(key, FINAL_HOLD_CAP_S, stopped=False)
             return True
+        if stream.queued:
+            # An interim frame: the stream is live, not stopped. What waited
+            # behind it posts now.
+            await self._drain(chat_id, stream)
         if not view.found:
             answer = text.lstrip("\n")
         elif view.has_progress and not view.has_answer:
@@ -1487,7 +1535,8 @@ class BurrowAdapter(BasePlatformAdapter):
         if raw.strip():
             stream.has_answer, stream.answer_raw = True, raw
             close = _hermes_fence_closer()
-            self._show(chat_id, stream, close(raw) if close else raw)
+            shown = hide_partial_fence(raw)
+            self._show(chat_id, stream, close(shown) if close else shown)
         return True
 
     def _early_step(self, chat_id: str, content: Any) -> SendResult:
@@ -1525,6 +1574,7 @@ class BurrowAdapter(BasePlatformAdapter):
             # path. The native bubble ends without a row of its own.
             for key, native in self._open_streams(chat_id):
                 self._retire(key, native)
+                await self._drain(chat_id, native)
             stream = _Stream(
                 chat_id=chat_id,
                 chunk_id=str(uuid.uuid4()),

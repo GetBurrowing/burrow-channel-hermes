@@ -355,6 +355,14 @@ async def test_the_cursor_is_stripped_before_hermess_display_fence_close(live, s
     assert shown["text"] == FENCED_PARTIAL.rstrip("\n") + "\n```"
 
 
+async def test_a_closing_fence_still_arriving_shows_no_stray_backticks(live, server):
+    partial = "Traceback:\n\n```\nValueError: no\n``"
+    await stream_partial(live, partial)
+    (shown,) = chunks(server)
+    assert "``" not in shown["text"].split("\n")[:-1], shown["text"]
+    assert shown["text"] == "Traceback:\n\n```\nValueError: no\n```"
+
+
 async def test_a_held_final_posts_at_the_cap_without_any_turn_end(live, server, monkeypatch):
     monkeypatch.setattr(adapter_mod, "FINAL_HOLD_CAP_S", 0.1)
     c = consumer([], "Answer.")
@@ -454,6 +462,70 @@ async def test_a_repeat_of_an_answer_already_posted_is_not_posted_again(live, se
     await turn_end(live)
     result = await final_send(live, "Answer.")
     assert result.success and replies(server) == ["Answer."]
+
+
+# ── a status line never overtakes the answer (stage 4) ───────────────────
+
+
+async def status_send(adapter, text, chat=CHAT):
+    """A non-final plain send, as Hermes's status line
+    (``_send_or_update_status_coro`` falls back to ``adapter.send``)."""
+    result = await adapter.send(chat, text)
+    await settle()
+    return result
+
+
+async def test_a_status_before_hermes_seals_a_stopped_partial_posts_after_it(live, server):
+    from gateway.stream_consumer_fences import ensure_closed_code_fences
+
+    c = await stream_partial(live)
+    result = await status_send(live, "❌ the provider refused the request")
+    assert result.success and replies(server) == []
+    sealed = ensure_closed_code_fences(FENCED_PARTIAL.rstrip())
+    await frame(c, live, sealed, finalize=True)
+    await final_send(live, FENCED_PARTIAL.rstrip() + "\n\nThe model provider refused the request.")
+    await turn_end(live)
+    assert replies(server) == [
+        "Here is the start.\n\n```python\ndef f():\n    return 1\n```\n\n"
+        "_Stopped before finishing._",
+        "❌ the provider refused the request",
+        "The model provider refused the request.",
+    ]
+
+
+async def test_a_status_after_a_held_final_posts_after_the_answer(live, server):
+    c = consumer([], "The whole answer.")
+    await frame(c, live, "The whole answer.", finalize=True)
+    await status_send(live, "⚠️ a status line")
+    assert replies(server) == []
+    await turn_end(live)
+    assert replies(server) == ["The whole answer.", "⚠️ a status line"]
+
+
+async def test_a_status_during_a_live_answer_posts_on_the_next_frame_and_ends_nothing(live, server):
+    c = await stream_partial(live, "Part one")
+    await status_send(live, "⚠️ a status line")
+    assert replies(server) == []
+    c._accumulated = "Part one, part two"
+    await frame(c, live, "Part one, part two" + CURSOR)
+    await settle()
+    assert replies(server) == ["⚠️ a status line"]
+    # The stream goes on: no done:true, and its answer still lands once.
+    assert not any(g["done"] for g in chunks(server))
+    await frame(c, live, "Part one, part two", finalize=True)
+    await turn_end(live)
+    assert replies(server) == ["⚠️ a status line", "Part one, part two"]
+
+
+async def test_a_status_during_a_quiet_live_answer_posts_after_the_hold(live, server, monkeypatch):
+    monkeypatch.setattr(adapter_mod, "STATUS_HOLD_S", 0.1)
+    await stream_partial(live, "Part one")
+    await status_send(live, "⚠️ a status line")
+    assert replies(server) == []
+    await asyncio.sleep(0.3)
+    await settle()
+    assert replies(server) == ["⚠️ a status line"]
+    assert not any(g["done"] for g in chunks(server))
 
 
 async def test_a_new_turn_ends_the_previous_stream(live, server):

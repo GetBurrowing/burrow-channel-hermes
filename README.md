@@ -682,7 +682,9 @@ those frames instead of posting it with `send`. Each frame becomes a
 - before any answer text, the bubble holds ONE step line: Hermes's own words,
   first line only, any token over 30 characters cut to 29 plus "…", at most 60
   characters, plain text (core renders the bubble as plain text). The next
-  step replaces it;
+  step replaces it. A terminal command, which Hermes renders as a fenced
+  block, shows as "💻 terminal: <first line of the command>" (the header
+  alone when there is no command). A fence line is never the step;
 - once answer text streams, the bubble shows only the answer, and no step is
   shown again in that answer;
 - the finalizing frame's answer is persisted as a `reply` once the turn has
@@ -701,6 +703,11 @@ Hermes's end-of-turn `stop_typing` plus a grace of 1.5 s.
   marker and a last paragraph "_Stopped before finishing._". Hermes's own
   error text follows as a separate message. A stopped turn with no answer text
   only closes the bubble.
+- A status line or other message Hermes sends while answer text is in the
+  bubble never lands before that answer. It waits until the answer is posted.
+  If the answer is still streaming, it waits at most 1.5 s, or until the next
+  frame shows the answer is still going. The answer itself is never ended
+  early by such a message.
 - Disconnect: core keeps a participant's bubble after it leaves, so
   `disconnect()` sends done:true for every open bubble while the socket is
   still up (a finalized answer still waiting for its turn end is posted
@@ -753,10 +760,22 @@ strings Hermes 1.0's `t()` returns for `gateway.background.*`):
 - a watcher notice in a shape the adapter does not recognise is posted as
   Hermes sent it, with one warning per process naming what was missing.
 
-Hermes usually posts such a notice while the turn that started the process is
-still running (otherwise the agent reports the result itself in a new turn),
-so a finished notice can show beside that turn's own bubble. A model answer that
-reads exactly like a notice is a normal answer and is posted whole.
+**When this applies: only while the launching turn is still running.**
+Hermes posts these notices through `_send_watcher_message` only when the job
+ends while the turn that started it is still running, so a finished notice can
+show beside that turn's own bubble. When the job outlives its turn:
+
+- started with `notify=true`, Hermes does not post a notice. It hands the
+  completion to the agent as a new turn, and the agent reports the result in
+  its own words, as a normal message. The plugin does not reshape or suppress
+  that reply, because it is a real agent response. If the model chooses to
+  quote the output, the reply carries it;
+- started without `notify=true`, Hermes sends nothing at all.
+
+**Tracebacks can still appear.** When a background job outlives its turn and was started with `notify=true`, the agent's own reply can quote the job's output, a traceback included, if the model chooses to. 0.7.0 does not mean tracebacks never reach the chat.
+
+A model answer that reads exactly like a notice is a normal answer and is
+posted whole.
 
 Not built: history injection on first contact per space, and inbound
 attachments (`message.attachments`) are not passed to Hermes yet.
