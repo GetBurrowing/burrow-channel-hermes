@@ -435,7 +435,8 @@ feature the handshake declares. A dispatch with neither gets
 no body and nothing to correlate is dropped, as the Claude Code sibling does.
 Correlation ids (`task_id`, `reason`, ...) are read from the signal root only;
 core dual-writes them to the root and `metadata`. Events carry
-`allow_gateway_control=False`: Burrow text never resolves Hermes /commands.
+`allow_gateway_control=False`: Burrow text never resolves Hermes /commands,
+except an allowlisted command from a trusted owner (see "Owner commands").
 
 Authorization. Hermes default-denies a platform with no allowlist. Burrow core
 already limits delivery to spaces the agent participates in, so the usual
@@ -478,10 +479,47 @@ A trusted message arrives as:
 ```
 
 The body still gets the special-token and mention neutralisers, and the
-framing line is one line (newlines in the name are folded). **Trust means
-instructions, not control:** `allow_gateway_control` stays `False`, so a
-trusted owner's text still cannot run Hermes /commands. Use the Hermes CLI
-for those.
+framing line is one line (newlines in the name are folded). A trusted
+owner's text is an instruction, not control: `allow_gateway_control` stays
+`False` on it, with one exception, the owner commands below.
+
+### Owner commands
+
+A trusted owner (the same test as above: server-set `author_type == "user"`
+and `author_user_id` in `BURROW_TRUSTED_USER_IDS`, never the display name)
+can run exactly three Hermes commands from Burrow:
+
+| Message | Hermes receives |
+| --- | --- |
+| `/new` or `/new <name>` | the same; Hermes asks for confirmation before it starts a fresh session |
+| `/reset` or `/reset <name>` | the same (Hermes's alias of `/new`) |
+| `/model` | the same; Hermes replies with the configured models |
+| `/model <id> [--provider NAME]` | the same plus `--session` |
+| `/model <id> ... --session` or `--once` | unchanged |
+| `/model reset` | unchanged on Hermes 1.0 (drops this chat's override); `/model reset --session` on older Hermes, where `reset` is just a model name |
+
+Only that event is sent with `allow_gateway_control=True`
+(`hermes_burrow_channel/commands.py`). Hermes reads that flag per event, and
+it also unlocks approvals and control prompts, so it is never set on any other
+text. Everything else stays conversation with the flag `False`:
+
+- any other command (`/update`, `/restart`, `/approve`, `/always`, `/stop`, ...);
+- any other `/model` flag (`--global`, `--runtime`, `--reasoning`,
+  `--refresh`, unknown), including an em-dash spelling Hermes would read as
+  a flag;
+- `/new@bot`, text before the command, a second line;
+- every command from an untrusted user, an agent, a user who shares the
+  owner's display name, or a message with no `author_user_id`.
+
+`--session` is appended because Hermes persists a plain `/model <id>` to
+config.yaml when the config has no `model.default` / `model.provider` or sets
+`model.persist_switch_by_default` (`hermes_cli/model_switch.py`
+`resolve_persist_behavior`). A switch relayed from Burrow lands in that
+chat's session override and never rewrites config.yaml.
+
+Trust is the id list in `.env`, written when the agent joins. If ownership of
+the runtime later moves to someone else, the previous owner's id stays
+trusted until the list is edited, or the agent is removed and joined again.
 
 Self-authored messages are dropped: any attention whose `message_id` this
 adapter posted, or whose `author_id` equals `signal.agent_id` or
@@ -630,8 +668,9 @@ reconnecting, and the adapter's `connect()` fails with code `invalid_url`.
   `tests/test_plugin_load.py` drives Hermes's own prompt function.
 - Burrow message text arrives wrapped in the untrusted envelope, except a
   message whose server-set author is a user listed in
-  `BURROW_TRUSTED_USER_IDS` (empty by default). No message, trusted or not,
-  can run Hermes slash commands (`allow_gateway_control=False`).
+  `BURROW_TRUSTED_USER_IDS` (empty by default). Only a trusted owner can run
+  Hermes slash commands, and only `/new`, `/reset` and `/model` (forced
+  session-scoped); every other message has `allow_gateway_control=False`.
 - Revoking the runtime in Burrow (or `Platform.Federation.revoke_runtime/1`)
   clears its token hash; the old token is then refused on reconnect.
 

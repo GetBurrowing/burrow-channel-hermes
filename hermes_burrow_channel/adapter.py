@@ -65,6 +65,7 @@ from .burrow_client import (
     NotConnected,
     PushRefused,
 )
+from .commands import gateway_command
 from .config import (
     RUNTIME_ID_ENV,
     TOKEN_ENV,
@@ -83,6 +84,26 @@ from .inbound import Attention, parse_attention
 from .redact import RedactingLogger
 
 logger = logging.getLogger(__name__)
+
+
+_MODEL_RESET_VERB: bool | None = None
+
+
+def hermes_has_model_reset() -> bool:
+    """True when the running Hermes treats ``/model reset`` as its reset verb
+    (hermes-agent 1.0, ``MODEL_SWITCH_RESET_TOKEN``). Probed once, by the API
+    present, never a version string. Unknown reads False: ``reset`` is then
+    sent as a model name with ``--session``, which never persists either way."""
+    global _MODEL_RESET_VERB
+    if _MODEL_RESET_VERB is None:
+        try:
+            from hermes_cli import model_switch
+        except Exception:  # pragma: no cover - real Hermes always has it
+            _MODEL_RESET_VERB = False
+        else:
+            _MODEL_RESET_VERB = hasattr(model_switch, "MODEL_SWITCH_RESET_TOKEN")
+    return _MODEL_RESET_VERB
+
 
 # The gateway platform key. Hermes keys sessions, `platform_toolsets.<key>`,
 # `platforms.<key>` and the model-visible "Source:"/"Platform:" lines on it
@@ -425,6 +446,27 @@ class BurrowAdapter(BasePlatformAdapter):
             message_id=message_id,
         )
         trusted = self.is_trusted_author(att)
+        # The command lane: a trusted owner's message that IS an allowlisted
+        # command (/new, /reset, /model; see commands.py) reaches Hermes as
+        # that command with allow_gateway_control=True. Hermes reads the flag
+        # per event and it also unlocks approvals and control prompts, so it is
+        # set only on this reduced text. Everything else, the owner's other
+        # text included, stays conversation with the flag False.
+        command = (
+            gateway_command(att.body, model_reset=hermes_has_model_reset()) if trusted else None
+        )
+        if command is not None:
+            return MessageEvent(
+                text=command,
+                message_type=MessageType.TEXT,
+                user_id=user_id,
+                user_name=user_name,
+                source=source,
+                raw_message=payload,
+                message_id=message_id,
+                timestamp=datetime.datetime.now(),
+                allow_gateway_control=True,
+            )
         if trusted:
             text = frame_trusted(
                 body=att.body,
@@ -447,8 +489,9 @@ class BurrowAdapter(BasePlatformAdapter):
             # The ids stay in raw_message; trust reaches the model only through
             # the text framing (frame_trusted vs wrap_untrusted).
             timestamp=datetime.datetime.now(),
-            # Burrow text is conversational: it never resolves /commands, a
-            # trusted owner's included. Trust means instructions, not control.
+            # Conversation: never resolves /commands or control prompts. Only
+            # the command lane above sets this, for an allowlisted command
+            # from a trusted owner.
             allow_gateway_control=False,
         )
 

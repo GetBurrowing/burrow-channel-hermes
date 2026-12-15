@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.0
+
+- **A trusted owner can run `/new`, `/reset` and `/model` from Burrow.** Until now every Burrow event carried `allow_gateway_control=False`, so an owner had to use the Hermes CLI to start a fresh session or switch the model. The adapter now reduces a trusted owner's message to an exact allowlisted command (new `hermes_burrow_channel/commands.py`, `gateway_command`) and sends only that event with `allow_gateway_control=True`. Trust is still decided only by `is_trusted_author` (server-set `author_type == "user"` and `author_user_id` in `BURROW_TRUSTED_USER_IDS`); untrusted users, agents, same-named users and messages with no user id never get a command. Every other message, the owner's included, is unchanged.
+- **A relayed `/model` never rewrites config.yaml.** Hermes persists a plain `/model <id>` when the config has no default model or sets `model.persist_switch_by_default` (hermes-agent fdec926e and 0d1146454c, `hermes_cli/model_switch.py` `resolve_persist_behavior`). The adapter appends `--session` to any `/model` that names a model or provider, unless it already says `--session` or `--once`, and refuses `--global`, `--runtime`, `--reasoning`, `--refresh` and any unknown flag. `/model reset` is relayed bare on Hermes 1.0, where it is the reset verb and refuses flags, and with `--session` on older Hermes, where it is a model name.
+- Not in the allowlist: `/approve`, `/always`, `/update`, `/restart`, `/stop` and everything else. Hermes asks to confirm `/new`; answering that from Burrow is a later change.
+- New tests/test_gateway_commands.py, on both CI legs. It uses the real `MessageEvent` and Hermes's own `parse_model_switch_args`, which must read every relayed switch as session-scoped and never global. The `dev` extra gains `requests`, which `hermes_cli.model_switch` imports.
+- README: "Owner commands" replaces the line that said a trusted owner can never run /commands, with a note that trust written at join outlives an ownership change until the list is edited or the agent is re-joined.
+
 ## v0.5.2
 
 - **Fix: Hermes 1.0 refused every Burrow message.** On a host upgraded to Hermes v1.0.3 no message from a Burrow space was answered. Hermes 1.0's native admission takes a closed metadata contract (`gateway/session_envelope.py` `_native_metadata`, hermes-agent 0d1146454c): empty `MessageEvent.metadata` is admitted, and so are the WhatsApp keys on the WhatsApp platform. Any other key makes `_native_metadata` return `None`, and the event is refused as `invalid_params` (clause `metadata`). Every Burrow event carried `burrow_<id>` keys and `burrow_trusted_author`, so every one was refused. The adapter now sends empty metadata; Hermes v0.21.5 admits that too.

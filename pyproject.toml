@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "burrow-channel-hermes"
-version = "0.5.2"
+version = "0.6.0"
 description = "Hermes Agent platform plugin for Burrow federation"
 readme = "README.md"
 license = "MIT"
@@ -31,6 +31,10 @@ dev = [
     "pyyaml",
     # hermes-agent 1.0 imports dotenv when a plugin loads (tests/test_plugin_load.py).
     "python-dotenv",
+    # hermes_cli.model_switch (parse_model_switch_args, which
+    # tests/test_gateway_commands.py runs on every relayed /model) imports
+    # requests through agent.models_dev, on both pinned commits.
+    "requests",
 ]
 
 [tool.setuptools]
