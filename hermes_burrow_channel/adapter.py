@@ -430,6 +430,59 @@ class _StepStream:
     # stream's answer, so they never overtake it (see ``_plain_send``).
     queued: list[tuple[str, dict[str, str] | None]] = field(default_factory=list)
     queue_timer: asyncio.Task | None = None
+    # The answer as streamed so far at each segment break (a tool boundary),
+    # in order, each a prefix of the next (see ``answer_rows``).
+    breaks: list[str] = field(default_factory=list)
+
+
+def answer_rows(breaks: list[str], final: str) -> tuple[list[str], str]:
+    """Split a streamed turn into the rows Hermes would post without native
+    streaming: one per answer segment that ended at a tool boundary, in order,
+    then the rest of ``final``.
+
+    ``breaks`` is the cumulative answer as streamed at each segment break.
+    Hermes's native transport never resets between segments, so every interim
+    frame carries all segments so far, while its finalize frame carries only
+    the agent's final response: the LAST segment. Each earlier segment is the
+    text a snapshot adds to the one before it.
+
+    ``final`` may also carry the full text (a final response that repeats the
+    earlier segments): the longest snapshot it starts with is cut off its head,
+    so no segment is posted twice (when the final goes on mid-line after that
+    snapshot, it posts whole and those segments are not posted on their own).
+    A segment equal to what is left of ``final`` (or its first paragraph) is
+    the final itself, ended by a trailing tool boundary, and is not posted on
+    its own.
+
+    Returns ``(earlier_segments, rest)``; ``rest`` may be empty."""
+    segments: list[str] = []
+    prev = ""
+    for snap in breaks:
+        piece = snap[len(prev) :] if snap.startswith(prev) else snap
+        segments.append(piece.strip("\n").rstrip())
+        prev = snap
+    head = final.lstrip("\n")
+    rest, cut, inside = final, -1, False
+    for k in range(len(breaks) - 1, -1, -1):
+        if breaks[k].strip() and head.startswith(breaks[k]):
+            after = head[len(breaks[k]) :]
+            cut = k
+            if not after or after.startswith("\n"):
+                rest = after.strip("\n")
+            else:
+                # The final goes on mid-line: those segments are part of its
+                # first paragraph, so the final posts whole, without them.
+                rest, inside = head, True
+            break
+    tail = rest.strip()
+    earlier = [
+        seg
+        for i, seg in enumerate(segments)
+        if seg.strip()
+        and not (inside and i <= cut)
+        and (i <= cut or not (seg.strip() == tail or tail.startswith(seg.strip() + "\n")))
+    ]
+    return earlier, rest
 
 
 # How Hermes joins answer text and progress lines in one native frame
@@ -497,6 +550,8 @@ class _FrameView:
     has_answer: bool = False
     cursor: str = ""
     missing: str | None = None
+    # The frame is the one Hermes pushes at a segment break (a tool boundary).
+    segment_break: bool = False
 
 
 def _stream_consumer_class() -> type | None:
@@ -538,8 +593,29 @@ def _consumer_view(start: Any) -> _FrameView:
     if not isinstance(cursor, str):
         return _FrameView(found=False, missing="stream consumer has no cfg.cursor")
     return _FrameView(
-        found=True, has_progress=bool(lines), has_answer=bool(accumulated), cursor=cursor
+        found=True,
+        has_progress=bool(lines),
+        has_answer=bool(accumulated),
+        cursor=cursor,
+        segment_break=_pushed_at_segment_break(start, consumer),
     )
+
+
+def _pushed_at_segment_break(start: Any, consumer: Any) -> bool:
+    """True when the consumer is pushing this frame for a segment break: its
+    ``_push_update`` (both pinned trees) holds a ``tick`` whose
+    ``got_segment_break`` is set and ``got_done`` is not. Read from the stack,
+    booleans only; False when the shape is not there."""
+    frame = start
+    for _ in range(CALLER_SEARCH_DEPTH):
+        if frame is None:
+            return False
+        if frame.f_locals.get("self") is consumer:
+            tick = frame.f_locals.get("tick")
+            if tick is not None and getattr(tick, "got_segment_break", False) is True:
+                return getattr(tick, "got_done", False) is not True
+        frame = frame.f_back
+    return False
 
 
 def _called_from_progress_sender(start: Any) -> bool:
@@ -1281,13 +1357,16 @@ class BurrowAdapter(BasePlatformAdapter):
         stream.closed = True
         self._cancel_timer(key)
         chat_id = key[0]
-        text = None
+        rows: list[str] = []
         if stream.final_text is not None:
-            text = stream.final_text
+            rows = self._rows(stream, stream.final_text)
         elif stopped and stream.has_answer and stream.answer_raw.strip():
-            text = stopped_message(stream.answer_raw)
-        if text is not None and self._usable(chat_id) is None:
-            result = await self._reply(chat_id, text, stream.reply_extras)
+            earlier, rest = answer_rows(stream.breaks, stream.answer_raw)
+            if not rest.strip() and earlier:
+                rest = earlier.pop()
+            rows = [*earlier, stopped_message(rest)]
+        if rows and self._usable(chat_id) is None:
+            result = await self._post_rows(chat_id, rows, stream.reply_extras)
             if result.success:
                 stream.persisted_id = result.message_id
                 stem = _answer_stem(stream.final_text or stream.answer_raw)
@@ -1299,6 +1378,31 @@ class BurrowAdapter(BasePlatformAdapter):
         if self._usable(chat_id) is None:
             self._close_bubble(chat_id, stream)
         await self._drain(chat_id, stream)
+
+    @staticmethod
+    def _rows(stream: _StepStream, final: str) -> list[str]:
+        """The rows ``final`` posts as: each earlier answer segment of the
+        stream, then the rest of ``final`` (S3m, see ``answer_rows``)."""
+        earlier, rest = answer_rows(stream.breaks, final)
+        return [*earlier, rest] if rest.strip() else earlier or [final]
+
+    async def _post_rows(
+        self, chat_id: str, rows: list[str], extras: dict[str, str] | None
+    ) -> SendResult:
+        """Post ``rows`` in order; the result of the last, or the first failure."""
+        result = SendResult(success=False, error="nothing to post")
+        for row in rows:
+            result = await self._reply(chat_id, row, extras)
+            if not result.success:
+                return result
+        return result
+
+    def _record_break(self, stream: _StepStream, raw: str) -> None:
+        """Remember the answer as streamed at a segment break."""
+        snap = _undo_display_close(raw).rstrip()
+        if not snap.strip() or (stream.breaks and stream.breaks[-1].startswith(snap)):
+            return  # nothing new since the last break
+        stream.breaks.append(snap)
 
     async def _drain(self, chat_id: str, stream: _StepStream) -> None:
         """Post the sends queued behind a held answer, in arrival order, now
@@ -1344,19 +1448,30 @@ class BurrowAdapter(BasePlatformAdapter):
         held = stream.final_text is not None
         answer = stream.final_text if held else stream.answer_raw
         stem = _answer_stem(answer)
-        if text.rstrip() in (answer.rstrip(), stem) or _answer_stem(text) == stem:
-            # Hermes's fallback final repeats the streamed answer: one row.
-            self._retire(key, stream)
-            result = await self._reply(chat_id, text, extras or stream.reply_extras)
-            await self._drain(chat_id, stream)
-            return result
-        if stem and text.startswith(stem) and text[len(stem) :].strip():
-            if not held or not final:
-                # The full answer after Hermes left the native lane: one row.
+        stems = [stem]
+        if not held and stream.breaks:
+            # Hermes's own send may carry only the current segment, not the
+            # earlier ones it streamed before a tool boundary (S3m).
+            current = _answer_stem(answer_rows(stream.breaks, answer)[1])
+            if current and current != stem:
+                stems.append(current)
+        for candidate in stems:
+            repeats = text.rstrip() == candidate or _answer_stem(text) == candidate
+            if candidate == stem:
+                repeats = repeats or text.rstrip() == answer.rstrip()
+            extends = bool(candidate) and text.startswith(candidate)
+            extends = extends and bool(text[len(candidate) :].strip())
+            if repeats or (extends and (not held or not final)):
+                # Hermes's fallback final repeating the streamed answer, or the
+                # full answer after it left the native lane: one row, after any
+                # earlier answer segment (S3m).
                 self._retire(key, stream)
-                result = await self._reply(chat_id, text, extras or stream.reply_extras)
+                result = await self._post_rows(
+                    chat_id, self._rows(stream, text), extras or stream.reply_extras
+                )
                 await self._drain(chat_id, stream)
                 return result
+        if stem and text.startswith(stem) and text[len(stem) :].strip():
             # Hermes sealed the stopped partial, then sends partial + its own
             # error: the partial posts once with the note, the error after it.
             stream.final_text, stream.answer_raw = None, stem
@@ -1416,7 +1531,9 @@ class BurrowAdapter(BasePlatformAdapter):
             stream.closed = True
             self._cancel_timer(key)
             if stream.final_text is not None:
-                await self._reply(key[0], stream.final_text, stream.reply_extras)
+                await self._post_rows(
+                    key[0], self._rows(stream, stream.final_text), stream.reply_extras
+                )
             if stream.shown is not None:
                 await self._push_done(key[0], stream.chunk_id, stream.shown)
             await self._drain(key[0], stream)
@@ -1532,6 +1649,11 @@ class BurrowAdapter(BasePlatformAdapter):
         else:
             return True  # the seed frame, or nothing yet: no empty bubble
         raw = _strip_cursor(answer, view.cursor)
+        if view.found and (view.segment_break or (view.has_progress and view.has_answer)):
+            # A tool boundary after answer text (S3m): Hermes's finalize frame
+            # will carry only the last segment, so the answer so far is kept to
+            # be posted as its own row(s) ahead of the final.
+            self._record_break(stream, raw)
         if raw.strip():
             stream.has_answer, stream.answer_raw = True, raw
             close = _hermes_fence_closer()

@@ -692,6 +692,13 @@ those frames instead of posting it with `send`. Each frame becomes a
   only what follows tells them apart; at most a couple of seconds), then
   done:true; a turn with no answer text just gets done:true, and nothing is
   persisted;
+- text, then a tool, then more text (with `streaming.enabled: true`): the
+  bubble shows all of it, but Hermes's finalizing frame carries only the last
+  part. Each earlier part that ended at a tool call is persisted as its own
+  message, in order, before the last part, the same rows Hermes posts without
+  streaming. The adapter notes where a part ended from Hermes's segment break
+  (and from progress arriving after answer text), never from the wording; no
+  part is posted twice, and step text is never part of one;
 - a frame that arrives after the answer landed is dropped.
 
 A bubble never outlives its turn. The turn ends at the first of: a frame of a

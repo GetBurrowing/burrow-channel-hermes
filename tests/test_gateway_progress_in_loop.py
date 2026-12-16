@@ -20,11 +20,17 @@ What is shown, on each pinned Hermes and each config:
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from stub_llm import Text, Tools
-from test_gateway_in_loop import _rig
+from test_gateway_in_loop import TURN_TIMEOUT, _rig
 
-from hermes_burrow_channel.adapter import BurrowAdapter
+from hermes_burrow_channel.adapter import (
+    FRAME_PROGRESS_SEPARATOR,
+    TURN_END_GRACE_S,
+    BurrowAdapter,
+)
 
 STREAMING = "streaming:\n  enabled: true\n"
 CONFIGS = {"default": "", "streaming": STREAMING}
@@ -53,6 +59,14 @@ EMOJI_ANSWERS = {
 
 TERMINAL_ANSWER = "Both commands ran and printed what they were asked to."
 
+# Text -> tool -> text (S3m): answer text before each tool call, in the same
+# assistant message, then the final answer.
+SEGMENT_ONE = "Let me check one file first."
+SEGMENT_TWO = "That one says alpha; now the second file."
+SEGMENT_LAST = "Done: the files say alpha and beta.\n\nSecond paragraph of the answer."
+# One answer, no tool: a rule inside it must not split it.
+NO_TOOL_ANSWER = "First part of a single answer.\n\n---\nAfter a rule, still the same answer."
+
 
 def _scripts(tmp_path) -> dict:
     one = tmp_path / "notes-one.txt"
@@ -67,6 +81,16 @@ def _scripts(tmp_path) -> dict:
         ]
     }
     scripts.update({marker: [Text(answer)] for marker, answer in EMOJI_ANSWERS.items()})
+    scripts["please check one file"] = [
+        Tools([("read_file", {"path": str(one)})], text=SEGMENT_ONE),
+        Text(SEGMENT_LAST),
+    ]
+    scripts["please check both files"] = [
+        Tools([("read_file", {"path": str(one)})], text=SEGMENT_ONE),
+        Tools([("read_file", {"path": str(two)})], text=SEGMENT_TWO),
+        Text(SEGMENT_LAST),
+    ]
+    scripts["answer without tools"] = [Text(NO_TOOL_ANSWER)]
     scripts["please run the commands"] = [
         Tools([("terminal", {"command": "echo first-step"})]),
         Tools([("terminal", {"command": "echo second-step"})]),
@@ -100,6 +124,18 @@ async def _turn(rig, text: str) -> tuple[list[str], list[dict]]:
     chunks_before = len(rig.chunks())
     replies = await rig.say(text)
     return replies, rig.chunks()[chunks_before:]
+
+
+async def _turn_rows(rig, text: str, rows: int) -> tuple[list[str], list[dict]]:
+    """Like ``_turn``, for a turn that posts ``rows`` rows: waits until that
+    many landed (an earlier row can land before the final is settled), then
+    long enough past the turn-end grace for any EXTRA row to land too."""
+    chunks_before, before = len(rig.chunks()), len(rig.replies())
+    await rig.send(text)
+    await rig.fake.wait_for(lambda: len(rig.replies()) - before >= rows, timeout=TURN_TIMEOUT)
+    await rig.idle()
+    await asyncio.sleep(TURN_END_GRACE_S + 0.5)
+    return rig.replies()[before:], rig.chunks()[chunks_before:]
 
 
 def _steps(chunks: list[dict]) -> list[dict]:
@@ -245,3 +281,36 @@ async def test_terminal_step_shows_the_command_not_a_fence(prig):
     # The second call, whose header Hermes dropped, still reads as a terminal step.
     assert "echo second-step" in steps[-1]["text"] and "terminal" in steps[-1]["text"]
     assert not any("echo" in r for r in prig.replies())
+
+
+@pytest.mark.parametrize(
+    ("marker", "segments"),
+    [
+        ("please check one file", [SEGMENT_ONE, SEGMENT_LAST]),
+        ("please check both files", [SEGMENT_ONE, SEGMENT_TWO, SEGMENT_LAST]),
+    ],
+)
+async def test_every_answer_segment_persists_once_in_order(prig, marker, segments):
+    """Text -> tool -> text (S3m). Under streaming Hermes's native frames are
+    cumulative and its finalize frame carries only the LAST segment, so the
+    earlier segments exist only in interim frames. Each shown answer segment
+    is persisted exactly once, as its own row, in order, as Hermes posts them
+    without streaming; no row holds step text."""
+    replies, chunks = await _turn_rows(prig, marker, len(segments))
+    assert replies == segments, (prig.config_name, replies)
+    assert not any(_is_step(r) for r in replies)
+    assert not any(FRAME_PROGRESS_SEPARATOR in r for r in replies)
+    shown = [c["text"] for c in chunks if not c["done"]]
+    for segment in segments:
+        if prig.config_name == "streaming":
+            # Shown in the bubble first (default config posts the earlier
+            # segments straight away instead).
+            assert any(segment in t for t in shown), (segment, shown)
+        assert sum(r.count(segment) for r in replies) == 1, (segment, replies)
+    # Every bubble got done:true.
+    assert {c["chunk_id"] for c in chunks} == {c["chunk_id"] for c in chunks if c["done"]}
+
+
+async def test_a_turn_without_tools_persists_one_row(prig):
+    replies, _chunks = await _turn_rows(prig, "answer without tools", 1)
+    assert replies == [NO_TOOL_ANSWER], (prig.config_name, replies)

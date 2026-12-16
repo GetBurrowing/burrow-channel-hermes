@@ -592,6 +592,129 @@ async def test_a_missing_turn_end_signal_warns_once_by_name(server, monkeypatch,
 # ── drift guards: the private Hermes internals the classification reads ──
 
 
+# ── S3m: text -> tool -> text ─────────────────────────────────────────────
+
+SEG1 = "Let me check one file first."
+SEG2 = "Done: the file says alpha."
+
+
+async def segment_break(self, adapter, text, *, turn="turn-1"):
+    """The frame Hermes's ``_push_update`` sends for a segment break: ``self``
+    is the consumer and its ``tick`` has ``got_segment_break`` set."""
+    tick = SimpleNamespace(got_segment_break=True, got_done=False)  # noqa: F841 - read from the stack
+    return await frame(self, adapter, text, turn=turn)
+
+
+async def stream_text_tool_text(adapter, *, tick=True, progress=True, final=SEG2):
+    """Hermes's frames for text -> tool -> text under streaming (measured on
+    both pinned trees): cumulative interim frames, then a finalize frame with
+    only the last segment."""
+    c = consumer([], "Let me che")
+    await frame(c, adapter, "Let me che" + CURSOR)
+    c._accumulated = SEG1
+    await frame(c, adapter, SEG1 + CURSOR)
+    if tick:
+        await segment_break(c, adapter, SEG1)
+    if progress:
+        c._tool_progress_lines.append("📖 Reading notes-one.txt")
+        await frame(
+            c, adapter, SEG1 + FRAME_PROGRESS_SEPARATOR + "📖 Reading notes-one.txt" + CURSOR
+        )
+        c._tool_progress_lines.clear()
+    c._accumulated = SEG1 + "\n\n" + SEG2
+    await frame(c, adapter, c._accumulated + CURSOR)
+    c._accumulated = final
+    await frame(c, adapter, final, finalize=True)
+
+
+@pytest.mark.parametrize(
+    ("tick", "progress"), [(True, True), (True, False), (False, True)], ids=["both", "tick", "step"]
+)
+async def test_earlier_segments_persist_as_their_own_rows_before_the_final(
+    live, server, tick, progress
+):
+    await stream_text_tool_text(live, tick=tick, progress=progress)
+    await turn_end(live)
+    assert replies(server) == [SEG1, SEG2]
+    assert chunks(server)[-1]["done"] is True
+
+
+async def test_without_a_segment_break_signal_only_the_final_persists(live, server):
+    """No tick and no progress after the answer: nothing says a segment ended,
+    so the finalize frame is the answer, as before (one row)."""
+    await stream_text_tool_text(live, tick=False, progress=False)
+    await turn_end(live)
+    assert replies(server) == [SEG2]
+
+
+async def test_a_final_carrying_the_full_text_does_not_repeat_the_earlier_segment(live, server):
+    await stream_text_tool_text(live, final=SEG1 + "\n\n" + SEG2)
+    await turn_end(live)
+    assert replies(server) == [SEG1, SEG2]
+
+
+async def test_a_turn_without_a_tool_persists_one_row(live, server):
+    c = consumer([], "One answer.")
+    await frame(c, live, "One answer." + CURSOR)
+    c._accumulated = "One answer.\n\nSecond paragraph."
+    await frame(c, live, c._accumulated + CURSOR)
+    await frame(c, live, c._accumulated, finalize=True)
+    await turn_end(live)
+    assert replies(server) == ["One answer.\n\nSecond paragraph."]
+
+
+async def test_a_turn_stopped_after_a_tool_posts_the_segment_then_the_half_with_the_note(
+    live, server
+):
+    c = consumer([], SEG1)
+    await frame(c, live, SEG1 + CURSOR)
+    await segment_break(c, live, SEG1)
+    c._accumulated = SEG1 + "\n\nDone: the fi"
+    await frame(c, live, c._accumulated + CURSOR)
+    await turn_end(live)
+    assert replies(server) == [SEG1, "Done: the fi\n\n_Stopped before finishing._"]
+
+
+async def test_hermess_fallback_final_after_a_tool_keeps_the_earlier_segment(live, server):
+    """Hermes leaves the native lane and sends the last segment itself: the
+    earlier segment still posts, once, ahead of it."""
+    c = consumer([], SEG1)
+    await frame(c, live, SEG1 + CURSOR)
+    await segment_break(c, live, SEG1)
+    c._accumulated = SEG1 + "\n\nDone: the"
+    await frame(c, live, c._accumulated + CURSOR)
+    await final_send(live, SEG2)
+    assert replies(server) == [SEG1, SEG2]
+
+
+def test_answer_rows_splits_cumulative_frames_into_segments():
+    rows = adapter_mod.answer_rows
+    assert rows([], "Only.") == ([], "Only.")
+    assert rows([SEG1], SEG2) == ([SEG1], SEG2)
+    assert rows(["A.", "A.\n\nB."], "C.") == (["A.", "B."], "C.")
+    # A final that carries the full text: the earlier segment is cut off its head.
+    assert rows(["A."], "A.\n\nC.") == (["A."], "C.")
+    assert rows(["A.", "A.\n\nB."], "A.\n\nB.\n\nC.") == (["A.", "B."], "C.")
+    # A final going on mid-line after a snapshot posts whole.
+    assert rows(["Here is"], "Here is the answer.") == ([], "Here is the answer.")
+    # A trailing tool boundary after the final segment: not posted twice.
+    assert rows(["A.", "A.\n\nC."], "C.") == (["A."], "C.")
+    # Nothing after the last snapshot: the segments are the rows.
+    assert rows(["A."], "A.") == (["A."], "")
+    # Step text is never part of a snapshot (cut at the separator before).
+    assert all(FRAME_PROGRESS_SEPARATOR not in r for r in rows(["A."], "C.")[0])
+
+
+def test_drift_segment_break_is_a_tick_flag_in_push_update():
+    params = inspect.signature(GatewayStreamConsumer._push_update).parameters
+    assert "tick" in params
+    from gateway.stream_consumer import _Tick
+
+    tick = _Tick()
+    assert tick.got_segment_break is False and tick.got_done is False
+    assert "got_segment_break" in inspect.getsource(GatewayStreamConsumer._push_update)
+
+
 def test_drift_consumer_fields_exist_on_a_real_consumer():
     c = GatewayStreamConsumer(object(), CHAT, StreamConsumerConfig())
     assert isinstance(c._tool_progress_lines, list)

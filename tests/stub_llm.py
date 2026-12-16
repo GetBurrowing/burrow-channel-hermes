@@ -47,6 +47,9 @@ class Text:
 @dataclass(frozen=True)
 class Tools:
     calls: list[tuple[str, dict[str, Any]]]
+    # Answer text the same assistant message carries before its tool calls
+    # (text -> tool -> text); streamed as deltas first when non-empty.
+    text: str = ""
 
 
 @dataclass(frozen=True)
@@ -144,10 +147,11 @@ class StubLLM:
                 if step is None:
                     calls = _terminal_calls(body, n)
                 if calls:
+                    lead = step.text if isinstance(step, Tools) else ""
                     if body.get("stream"):
-                        self._stream_tools(model, calls)
+                        self._stream_tools(model, calls, lead)
                     else:
-                        self._json(200, _tool_completion(model, calls))
+                        self._json(200, _tool_completion(model, calls, lead))
                     return
                 if isinstance(step, Text):
                     text = step.text
@@ -161,7 +165,9 @@ class StubLLM:
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 self.wfile.flush()
 
-            def _stream_tools(self, model: str, tool_calls: list[dict[str, Any]]) -> None:
+            def _stream_tools(
+                self, model: str, tool_calls: list[dict[str, Any]], lead: str = ""
+            ) -> None:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -172,6 +178,15 @@ class StubLLM:
                     "created": int(time.time()),
                     "model": model,
                 }
+                for i, part in enumerate(_split(lead, 3) if lead else []):
+                    if i:
+                        time.sleep(stub.DELTA_GAP_S)
+                    delta = {"role": "assistant", "content": part}
+                    self._sse(
+                        {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                    )
+                if lead:
+                    time.sleep(stub.DELTA_GAP_S)
                 calls = [{"index": i, **call} for i, call in enumerate(tool_calls)]
                 for delta, finish in (
                     ({"role": "assistant", "content": None, "tool_calls": calls}, None),
@@ -335,7 +350,7 @@ def _terminal_calls(body: dict[str, Any], n: int) -> list[dict[str, Any]]:
     ]
 
 
-def _tool_completion(model: str, calls: list[dict[str, Any]]) -> dict[str, Any]:
+def _tool_completion(model: str, calls: list[dict[str, Any]], lead: str = "") -> dict[str, Any]:
     return {
         "id": "chatcmpl-stub",
         "object": "chat.completion",
@@ -346,7 +361,7 @@ def _tool_completion(model: str, calls: list[dict[str, Any]]) -> dict[str, Any]:
                 "index": 0,
                 "message": {
                     "role": "assistant",
-                    "content": None,
+                    "content": lead or None,
                     "tool_calls": calls,
                 },
                 "finish_reason": "tool_calls",
