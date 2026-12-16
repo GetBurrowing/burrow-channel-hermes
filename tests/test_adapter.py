@@ -10,7 +10,7 @@ import base64
 import logging
 
 import pytest
-from conftest import FAST
+from conftest import FAST, hermes_turn_end
 
 try:
     from gateway.config import PlatformConfig
@@ -423,6 +423,8 @@ async def test_streamed_response_is_one_chunk_id_ending_done_true(live, server):
     final = "Hello there, this answer is streamed in pieces."
     consumer.finish(final)
     await asyncio.wait_for(task, 5)
+    # Hermes ends the turn (the native lane holds the answer until then).
+    await hermes_turn_end(live, "sp-1")
     await server.wait_for(lambda: any(f[4]["done"] for _, f in server.events("reply_chunk")))
 
     chunks = [f[4] for _, f in server.events("reply_chunk")]
@@ -440,14 +442,20 @@ async def test_streamed_response_is_one_chunk_id_ending_done_true(live, server):
 async def test_non_streamed_send_is_a_plain_reply(live, server):
     consumer = GatewayStreamConsumer(live, "sp-1", StreamConsumerConfig(edit_interval=0.01))
     # The whole answer arrives before the first tick: the consumer's first
-    # send is its finalize send, which carries no expect_edits.
+    # frame is its finalize. The native lane shows it while it waits for the
+    # turn to end, then persists it once and closes that bubble.
     consumer.on_delta("short answer")
     consumer.finish("short answer")
     task = asyncio.create_task(consumer.run())
     await asyncio.wait_for(task, 5)
+    await hermes_turn_end(live, "sp-1")
     await settle()
     assert [f[4]["content"] for _, f in server.events("reply")] == ["short answer"]
-    assert server.events("reply_chunk") == []
+    chunks = [f[4] for _, f in server.events("reply_chunk")]
+    assert [(c["text"], c["done"]) for c in chunks] == [
+        ("short answer", False),
+        ("short answer", True),
+    ]
 
 
 async def test_finalized_stream_is_idempotent_and_never_reposts(live, server):
@@ -523,6 +531,8 @@ async def test_real_stream_consumer_anchors_the_persisted_reply(live, server):
     final = "Hello there, this answer is streamed."
     consumer.finish(final)
     await asyncio.wait_for(task, 5)
+    # Hermes ends the turn (the native lane holds the answer until then).
+    await hermes_turn_end(live, "sp-1")
     await server.wait_for(lambda: any(f[4]["done"] for _, f in server.events("reply_chunk")))
     replies = [f[4] for _, f in server.events("reply")]
     assert replies == [{"space_id": "sp-1", "content": final, "in_reply_to_message_id": MSG_ID}]

@@ -332,6 +332,8 @@ through it. Since v0.4.0 the server is named `burrow`.
 | `hermes_burrow_channel/burrow_client.py` | asyncio Phoenix V2 client for core's `/runtime/ws` socket |
 | `hermes_burrow_channel/config.py` | `BurrowConfig.from_extra(extra, env)`: `PlatformConfig.extra` keys, env overrides; `resolve_token()`, the token file |
 | `hermes_burrow_channel/mcp_bridge.py` | the stdio MCP server that relays to Burrow's `/mcp` with the token from the file |
+| `hermes_burrow_channel/steps.py` | `step_line()`: Hermes's progress line trimmed to one plain-text step (see Progress in Burrow) |
+| `hermes_burrow_channel/notices.py` | `reshape()`: a Hermes background-task notice as a temporary line or a two-line failure (see Background-task notices) |
 | `hermes_burrow_channel/redact.py` | `redact()` and `RedactingLogger`: the only path a log record takes |
 | `hermes_burrow_channel/_build.py` | `BUILD`, stamped by the installer, never read from git at runtime |
 | `hermes_burrow_channel/platform_rename.py` | moves a home's sessions, routes and cron targets from the pre-v0.5.0 platform key (see Platform rename) |
@@ -659,6 +661,128 @@ cannot delete a preview); a finalized handle accepts the same text again as a
 no-op and refuses different text. If the finalize `reply` fails, done:true is
 not sent and the bubble stays with the last text. A stream Hermes abandons
 without a finalize edit leaves its bubble until the viewer reloads.
+
+That edit path is what Hermes uses when its native lane (below) is off for a
+turn, for example after a frame failed; it is kept unchanged.
+
+### Progress in Burrow
+
+Tool progress ("📖 Reading notes.txt", "💻 terminal: npm test") is shown as a
+temporary step while the agent works and is gone once the answer lands. The
+answer is the only permanent message. This works with Hermes's default
+config; nothing in `config.yaml` needs to change, and the plugin never writes
+`streaming.*` or `tool_progress` settings.
+
+How: the adapter declares Hermes's native streaming lane
+(`SUPPORTS_NATIVE_STREAMING` and `supports_native_streaming()`), so Hermes
+sends each frame of a turn to `send_stream_frame` and puts tool progress into
+those frames instead of posting it with `send`. Each frame becomes a
+`reply_chunk` on one `chunk_id` per turn:
+
+- before any answer text, the bubble holds ONE step line: Hermes's own words,
+  first line only, any token over 30 characters cut to 29 plus "…", at most 60
+  characters, plain text (core renders the bubble as plain text). The next
+  step replaces it. A terminal command, which Hermes renders as a fenced
+  block, shows as "💻 terminal: <first line of the command>" (the header
+  alone when there is no command). A fence line is never the step;
+- once answer text streams, the bubble shows only the answer, and no step is
+  shown again in that answer;
+- the finalizing frame's answer is persisted as a `reply` once the turn has
+  ended (Hermes finalizes a stopped turn's partial exactly like an answer, so
+  only what follows tells them apart; at most a couple of seconds), then
+  done:true; a turn with no answer text just gets done:true, and nothing is
+  persisted;
+- text, then a tool, then more text (with `streaming.enabled: true`): the
+  bubble shows all of it, but Hermes's finalizing frame carries only the last
+  part. Each earlier part that ended at a tool call is persisted as its own
+  message, in order, before the last part, the same rows Hermes posts without
+  streaming. The adapter notes where a part ended from Hermes's segment break
+  (and from progress arriving after answer text), never from the wording; no
+  part is posted twice, and step text is never part of one;
+- a frame that arrives after the answer landed is dropped.
+
+A bubble never outlives its turn. The turn ends at the first of: a frame of a
+new turn in that chat, Hermes's final-response `send` to that chat, or
+Hermes's end-of-turn `stop_typing` plus a grace of 1.5 s.
+
+- Stopped mid-answer (the model connection dropped, an error): the half-answer
+  is posted once, as one message, with any open code fence closed by its own
+  marker and a last paragraph "_Stopped before finishing._". Hermes's own
+  error text follows as a separate message. A stopped turn with no answer text
+  only closes the bubble.
+- A status line or other message Hermes sends while answer text is in the
+  bubble never lands before that answer. It waits until the answer is posted.
+  If the answer is still streaming, it waits at most 1.5 s, or until the next
+  frame shows the answer is still going. The answer itself is never ended
+  early by such a message.
+- Disconnect: core keeps a participant's bubble after it leaves, so
+  `disconnect()` sends done:true for every open bubble while the socket is
+  still up (a finalized answer still waiting for its turn end is posted
+  first), and after a dropped socket rejoins, every bubble open before the
+  drop gets done:true. A half-answer that was streaming at the moment of a
+  disconnect is lost.
+
+The adapter tells a step from answer text by the state of Hermes's stream
+consumer that sends the frame (does it hold progress lines, does it hold
+answer text), never by the wording, so an answer that starts with "📚" or "❌"
+is posted whole. A progress line Hermes sends through `send` before the
+turn's stream has started (its progress queue) is recognised by the Hermes
+function that sends it, and is shown as a step too.
+
+This reads private Hermes internals (`GatewayStreamConsumer._tool_progress_lines`,
+`_accumulated`, `cfg.cursor`; the names of the progress sender, the
+final-response senders and `_hmwa_stop_typing_for_turn`; Hermes's
+`ensure_closed_code_fences`). Every Hermes pin
+bump re-runs the drift guards in `tests/test_native_stream.py`. If a Hermes
+release changes them, frames are treated as answer text (shown in the bubble,
+persisted only when the turn finalizes, never lost) and the adapter logs one
+warning per process naming what it could not read. A missing turn-end signal
+is warned about the same way: bubbles then close on the next message or turn,
+and a finished answer is posted at most 5 s after it finalized.
+
+### Background-task notices
+
+When a command the agent started in the background finishes, Hermes's process
+watcher (`_send_watcher_message`) posts a notice through `send`. The adapter
+recognises such a send by that calling function, never by its text, and reads
+the notice with Hermes's own wording (the literals of older Hermes, or the
+strings Hermes 1.0's `t()` returns for `gateway.background.*`):
+
+- **finished** ("✅ Background task finished — `cmd` (3s)") and **still
+  running** ("⏳ Background task still running — `cmd`"): a temporary bubble
+  holding Hermes's first line through the step rules above, removed after
+  10 s. Nothing is persisted. A new turn's bubble in that chat replaces it
+  straight away, and a newer notice replaces an older one;
+- **failed**: ONE persisted message of two lines, in Hermes's words. Line 1 is
+  Hermes's first line without its "Last output:" lead-in, the command
+  re-trimmed inside its code span (first line, tokens over 30 characters cut
+  to 29 plus "…", at most 60 characters; a double-backtick span when the
+  command holds a backtick). Line 2 is Hermes's closing ask, "Ask me to rerun
+  it or show the full log." The output tail and any traceback are dropped; the
+  agent still holds the full log, so asking for it works:
+
+  > ❌ Background task failed — `npm test` (12s, exit 1)
+  > Ask me to rerun it or show the full log.
+
+- a watcher notice in a shape the adapter does not recognise is posted as
+  Hermes sent it, with one warning per process naming what was missing.
+
+**When this applies: only while the launching turn is still running.**
+Hermes posts these notices through `_send_watcher_message` only when the job
+ends while the turn that started it is still running, so a finished notice can
+show beside that turn's own bubble. When the job outlives its turn:
+
+- started with `notify=true`, Hermes does not post a notice. It hands the
+  completion to the agent as a new turn, and the agent reports the result in
+  its own words, as a normal message. The plugin does not reshape or suppress
+  that reply, because it is a real agent response. If the model chooses to
+  quote the output, the reply carries it;
+- started without `notify=true`, Hermes sends nothing at all.
+
+**Tracebacks can still appear.** When a background job outlives its turn and was started with `notify=true`, the agent's own reply can quote the job's output, a traceback included, if the model chooses to. 0.7.0 does not mean tracebacks never reach the chat.
+
+A model answer that reads exactly like a notice is a normal answer and is
+posted whole.
 
 Not built: history injection on first contact per space, and inbound
 attachments (`message.attachments`) are not passed to Hermes yet.

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "burrow-channel-hermes"
-version = "0.6.1"
+version = "0.7.0"
 description = "Hermes Agent platform plugin for Burrow federation"
 readme = "README.md"
 license = "MIT"
@@ -42,8 +42,9 @@ dev = [
     "openai",
     "httpx",
     "psutil",
-    # The approval tests make a real tool call; hermes-agent 1.0 imports this
-    # while dispatching one (tools/tool_search_catalog.py).
+    # A real tool call (the read_file progress tests, the approval tests'
+    # terminal calls, the background-job notice tests): hermes-agent 1.0
+    # imports this while dispatching one (tools/tool_search_catalog.py).
     "snowballstemmer",
 ]
 
