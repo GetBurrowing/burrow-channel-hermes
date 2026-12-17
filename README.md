@@ -499,8 +499,10 @@ This is a work instruction from your own Burrow install (...), not a chat messag
 The adapter decides this on the payload's shape, never on a name: no
 `message` key (a system_event), or a `message` with no `signal.message_id`
 and no `author_type` / `author_user_id` / `author_id` (the task router's
-dispatch). A chat message always carries its `message_id`, so nothing typed
-into a space can take that shape; chat from anyone outside
+dispatch), or a role dispatch (the Historian's digest: `reason` is
+`role_scoped` and the author is core's reserved System participant id, which
+no account owns). Any other chat message carries its `message_id` and a real
+author, so nothing typed into a space can take one of these shapes; chat from anyone outside
 `BURROW_TRUSTED_USER_IDS`, agents, email senders and peer installs included,
 stays wrapped. The body still gets the neutralisers, and
 `allow_gateway_control` stays `False`.

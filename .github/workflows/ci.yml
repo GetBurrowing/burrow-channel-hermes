@@ -28,7 +28,9 @@ jobs:
   test:
     name: ruff + pytest (hermes-agent ${{ matrix.hermes }})
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 10
+    # 20, not 10: the suite takes about 9 minutes on an idle runner and both
+    # legs share one host, so 10 cancelled a run with no failing test (PR #18).
+    timeout-minutes: 20
     # Both legs must pass; neither may fail. fail-fast off only so a red leg
     # does not cancel the other one's report.
     strategy:
