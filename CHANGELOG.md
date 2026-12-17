@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.7.3
+
+- **Fix: a task-router dispatch is now answered with a receipt.** Before this, core could not tell a dispatch that never reached Hermes from one Hermes received and dropped: both looked like silence until the no-ack alarm fired. For a DISPATCH attention only (its signal carries both `correlation_id` and `stage_id`) the adapter now pushes one `execution_event` frame: `execution.received` once the attention is handed to Hermes, or `execution.delivery_rejected` with a fixed reason code when it is dropped: `content_less` (no body and nothing to correlate), `duplicate_in_window` (the client's dedupe window, Hermes's message dedupe, or the second copy of the same dispatch), `self_authored`, or `handler_error` (`handle_message` raised; this one follows a `received`). Idempotency keys are `received:<correlation_id>:<runtime_id>` and `rejected:<correlation_id>:<reason>`.
+- **The payload holds ids only**: `task_id`, `event_type` and `idempotency_key` on the frame, and `correlation_id`, `stage_id` and (on a rejection) `reason` in its payload. Never message text, never a token. A receipt is a report, not an acknowledgment of the work.
+- **Fire-and-forget.** The frame is not awaited (core answers `execution_event` with a pushed `execution_event_ack`, not a reply), a failed send is logged at debug, and nothing about it can delay or drop the message. A core that does not yet accept these event types refuses them in that ack (`invalid_event_type`); the adapter logs that once per connect, at debug, and carries on.
+- **Unchanged:** chat attentions (no `correlation_id`) push nothing. Needs a core that accepts `execution.received` / `execution.delivery_rejected` for the receipt to be recorded; against an older core the behaviour is otherwise identical to 0.7.2.
+
 ## v0.7.2
 
 - **Fix: the task router's second copy of a dispatch was still untrusted.** Core delivers a task dispatch twice: directly, and as a message the router posts in the task's own space, which is then routed to the assignee as chat. 0.7.1 framed the direct one as a system dispatch and still wrapped the posted one, so an agent reported "the follow-up was an untrusted relay". The posted copy is now a system dispatch too. It is recognised by the payload's shape: `author_type` is `system`, there is no user id, and the signal carries a `task_id`, which core sets only for a task's space. Inbound email and peer-install authors are `system` as well, but they post into a mailbox's or a shared space and carry no `task_id`, so they stay wrapped.

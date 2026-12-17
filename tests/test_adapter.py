@@ -800,3 +800,198 @@ async def test_burrow_only_host_connects_without_a_warning(server, monkeypatch, 
     assert await adapter.connect() is True
     await adapter.disconnect()
     assert not [r for r in caplog.records if "is deprecated" in r.getMessage()]
+
+
+# ── dispatch receipts (execution.received / execution.delivery_rejected) ──
+#
+# A dispatch attention (its signal carries `correlation_id` AND `stage_id`)
+# gets one `execution_event` frame back: `execution.received` once it is handed
+# to Hermes, `execution.delivery_rejected` with a fixed reason code when it is
+# dropped. Chat attentions get nothing. The frame never carries message text.
+
+CORRELATION = "0190a0b0-c0d0-7e00-8f00-000000000001"
+
+
+def dispatch_attention(content="Run stage 3.", correlation_id=CORRELATION, **signal):
+    return {
+        "signal": {
+            "reason": "task_dispatch",
+            "task_id": "t-dispatch",
+            "space_id": "sp-exec",
+            "correlation_id": correlation_id,
+            "stage_id": "st-3",
+            **signal,
+        },
+        "context": {"task": {"id": "t-dispatch"}},
+        "message": {"content": content, "author": "TaskRouter"},
+    }
+
+
+def execution_events(server):
+    return [f[4] for _i, f in server.events("execution_event")]
+
+
+def assert_no_content(frame, *texts):
+    import json as _json
+
+    wire = _json.dumps(frame)
+    assert TOKEN not in wire
+    for text in texts:
+        assert text not in wire
+
+
+async def test_dispatch_handed_to_hermes_pushes_execution_received(live, server):
+    await server.push("attention", dispatch_attention(content="SECRET-BODY do the work"))
+    await server.wait_for(lambda: server.events("execution_event"))
+    await settle()
+    assert len(live.events) == 1
+    (frame,) = execution_events(server)
+    assert frame["event_type"] == "execution.received"
+    assert frame["task_id"] == "t-dispatch"
+    assert frame["idempotency_key"] == f"received:{CORRELATION}:rt-01a0d6c5"
+    # Exactly the receipt contract's payload keys.
+    assert frame["payload"] == {"correlation_id": CORRELATION, "stage_id": "st-3"}
+    assert_no_content(frame, "SECRET-BODY")
+
+
+async def _rejected(server, reason):
+    await server.wait_for(lambda: server.events("execution_event"))
+    await settle()
+    (frame,) = execution_events(server)
+    assert frame["event_type"] == "execution.delivery_rejected"
+    assert frame["task_id"] == "t-dispatch"
+    assert frame["idempotency_key"] == f"rejected:{CORRELATION}:{reason}"
+    assert frame["payload"] == {
+        "correlation_id": CORRELATION,
+        "stage_id": "st-3",
+        "reason": reason,
+    }
+    return frame
+
+
+async def test_content_less_dispatch_is_rejected_content_less(live, server):
+    # No body and nothing on the signal's root to correlate: a reconnect echo
+    # shape. The task id is only in metadata, which is enough for the receipt.
+    payload = dispatch_attention()
+    del payload["message"]
+    del payload["signal"]["task_id"]
+    payload["signal"]["metadata"] = {"task_id": "t-dispatch"}
+    await server.push("attention", payload)
+    await _rejected(server, "content_less")
+    assert live.events == []
+
+
+async def test_duplicate_dispatch_in_the_client_window_is_rejected(live, server):
+    await server.push("attention", dispatch_attention(content="SECRET-BODY"))
+    await server.push("attention", dispatch_attention(content="SECRET-BODY"))
+    await server.wait_for(lambda: len(server.events("execution_event")) >= 2)
+    await settle()
+    assert len(live.events) == 1
+    # The client's window drops the copy on the reader, before the handler
+    # that sends the receipt runs, so the two frames may arrive in any order.
+    frames = sorted(execution_events(server), key=lambda f: f["event_type"])
+    assert [f["event_type"] for f in frames] == [
+        "execution.delivery_rejected",
+        "execution.received",
+    ]
+    assert frames[0]["payload"]["reason"] == "duplicate_in_window"
+    assert frames[0]["idempotency_key"] == f"rejected:{CORRELATION}:duplicate_in_window"
+    for frame in frames:
+        assert_no_content(frame, "SECRET-BODY")
+
+
+async def test_second_copy_of_a_dispatch_is_rejected_duplicate_in_window(live, server):
+    # The router's chat copy (no correlation id) arrives first; the direct
+    # dispatch with the same text is then dropped by the adapter's own dedupe.
+    chat_copy = {
+        "signal": {"reason": "mention", "space_id": "sp-exec", "task_id": "t-dispatch"},
+        "message": {"content": "Run stage 3.", "author": "TaskRouter", "author_type": "system"},
+    }
+    chat_copy["signal"]["message_id"] = "m-copy"
+    await server.push("attention", chat_copy)
+    await settle()
+    await server.push("attention", dispatch_attention())
+    await _rejected(server, "duplicate_in_window")
+
+
+async def test_self_authored_dispatch_is_rejected_self_authored(live, server):
+    payload = dispatch_attention()
+    payload["message"]["author_id"] = "agent-self"
+    payload["signal"]["agent_id"] = "agent-self"
+    await server.push("attention", payload)
+    await _rejected(server, "self_authored")
+    assert live.events == []
+
+
+async def test_handler_error_is_rejected_handler_error(live, server):
+    async def boom(event):
+        raise RuntimeError("SECRET-BODY in the exception")
+
+    live.handle_message = boom
+    await server.push("attention", dispatch_attention())
+    await server.wait_for(lambda: len(server.events("execution_event")) >= 2)
+    await settle()
+    frames = execution_events(server)
+    assert [f["event_type"] for f in frames] == [
+        "execution.received",
+        "execution.delivery_rejected",
+    ]
+    assert frames[1]["payload"] == {
+        "correlation_id": CORRELATION,
+        "stage_id": "st-3",
+        "reason": "handler_error",
+    }
+    assert frames[1]["idempotency_key"] == f"rejected:{CORRELATION}:handler_error"
+    for frame in frames:
+        assert_no_content(frame, "SECRET-BODY")
+
+
+async def test_chat_attention_pushes_no_execution_event(live, server):
+    await server.push("attention", chat_attention(task_id="t-chat", stage_id="st-chat"))
+    await server.push("attention", {"signal": {"reason": "system_event"}})
+    await server.push("attention", chat_attention(message_id="m-2"))
+    await server.push("attention", chat_attention(message_id="m-2"))
+    await settle()
+    await settle()
+    assert len(live.events) == 2
+    assert server.events("execution_event") == []
+
+
+async def test_dispatch_without_a_stage_id_pushes_no_execution_event(live, server):
+    payload = dispatch_attention()
+    del payload["signal"]["stage_id"]
+    await server.push("attention", payload)
+    await settle()
+    assert len(live.events) == 1
+    assert server.events("execution_event") == []
+
+
+async def test_a_failed_receipt_push_never_stops_handle_message(live, server, monkeypatch):
+    def broken_send(*_args, **_kwargs):
+        raise ConnectionError("socket gone")
+
+    monkeypatch.setattr(live.client, "_send_frame", broken_send)
+    await server.push("attention", dispatch_attention())
+    await settle()
+    assert len(live.events) == 1
+
+
+async def test_an_older_core_refusing_the_event_type_is_logged_once_at_debug(live, server, caplog):
+    caplog.set_level(logging.DEBUG)
+    for n in range(2):
+        await server.push(
+            "attention",
+            dispatch_attention(content=f"Run stage {n}.", correlation_id=f"{CORRELATION[:-1]}{n}"),
+        )
+        await server.wait_for(lambda n=n: len(server.events("execution_event")) > n)
+        # Core answers execution_event with a pushed execution_event_ack, not a
+        # phx_reply; an older core refuses the unknown event type there.
+        await server.push(
+            "execution_event_ack",
+            {"idempotency_key": "x", "status": "error", "error": ":invalid_event_type"},
+        )
+        await settle()
+    assert len(live.events) == 2
+    refusals = [r for r in caplog.records if "execution_event refused" in r.getMessage()]
+    assert len(refusals) == 1
+    assert refusals[0].levelno == logging.DEBUG
