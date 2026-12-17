@@ -283,7 +283,9 @@ async def test_system_event_with_no_message_yields_the_prompt(live, server):
     assert event.text.split("\n")[2] == "Run stage 3."
     assert event.source.chat_id == "sp-exec"  # reply target from metadata
     assert event.user_id == SYSTEM_USER
-    assert 'reason="system_event"' in event.text.split("\n")[0]
+    assert event.text.split("\n")[0] == (
+        "[Burrow system dispatch (reason system_event, responsibility_key execution, task_id t-2)]"
+    )
 
 
 async def test_self_authored_messages_are_dropped(live, server):

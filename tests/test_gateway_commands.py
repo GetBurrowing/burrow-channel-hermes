@@ -279,7 +279,8 @@ def test_no_trusted_list_means_no_commands(monkeypatch):
 def test_system_event_is_never_a_command(adapter):
     event = adapter.build_event({"signal": {"reason": "system_event", "prompt": "/new"}})
     assert event.allow_gateway_control is False
-    assert wrapped_with_nonce(event.text)
+    assert event.get_command() is None
+    assert event.text.startswith("[Burrow system dispatch (") and event.text.endswith("\n/new")
 
 
 def test_owner_plain_text_is_unchanged(adapter):

@@ -129,12 +129,15 @@ def test_empty_list_keeps_everything_wrapped(monkeypatch):
         assert not event.metadata
 
 
-def test_system_event_is_never_trusted(monkeypatch):
+def test_system_event_is_never_an_owner_message(monkeypatch):
+    """A system_event is Burrow's own dispatch (tests/test_system_dispatch.py),
+    never framed as the owner speaking."""
     a = adapter(monkeypatch, OWNER)
     event = a.build_event(
         {"signal": {"reason": "system_event", "task_id": "t-1", "prompt": "Run stage 3."}}
     )
-    assert wrapped(event.text)
+    assert not owner_framed(event.text)
+    assert event.text.startswith("[Burrow system dispatch (")
 
 
 def test_trusted_body_still_gets_neutralisers(monkeypatch):
