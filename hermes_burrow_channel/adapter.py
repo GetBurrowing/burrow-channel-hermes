@@ -84,6 +84,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import logging
 import mimetypes
 import os
@@ -228,6 +229,10 @@ ALLOWED_USERS_ENV = env_pair("BURROW_ALLOWED_USERS")
 ALLOW_ALL_ENV = env_pair("BURROW_ALLOW_ALL_USERS")
 HOME_CHANNEL_ENV = env_pair("BURROW_HOME_CHANNEL")
 AGENT_ID_ENV = env_pair("BURROW_AGENT_ID")
+
+# How long the second copy of one task dispatch (same task, same text) is
+# dropped. Short: a later re-dispatch of the same stage must still arrive.
+DISPATCH_DEDUPE_TTL_S = 300
 
 # The reserved id core posts role dispatches under (historian_dispatcher.ex
 # ``@system_participant_sentinel``): a ``user`` participant no account owns.
@@ -803,6 +808,9 @@ class BurrowAdapter(BasePlatformAdapter):
         # client's 1 s identity window: catches a dead-letter replay after a
         # reconnect, which arrives far outside that window.
         self._dedup = MessageDeduplicator(ttl_seconds=DEDUPE_TTL_S)
+        # The task router sends a dispatch directly AND posts the same text in
+        # the task's space; the second copy to arrive is dropped (see _classify).
+        self._dispatch_dedup = MessageDeduplicator(ttl_seconds=DISPATCH_DEDUPE_TTL_S)
         self._self_ids = {
             v for v in (env_value(_ScopedEnv(), AGENT_ID_ENV), extra.get("agent_id")) if v
         }
@@ -967,11 +975,21 @@ class BurrowAdapter(BasePlatformAdapter):
           System participant, a ``user`` row whose id is
           ``SYSTEM_PARTICIPANT_ID`` (core historian_dispatcher.ex
           ``@system_participant_sentinel``). No account has that id, and the
-          id is read from the participant row, so a person cannot author one.
+          id is read from the participant row, so a person cannot author one;
+        - the router's own post in a TASK's space: core posts every dispatch
+          there too (execution_space.ex ``post_engagement/3``) as the space's
+          synthetic ``system`` participant, and routes it to the assignee as a
+          chat message. Recognised by ``author_type == "system"`` with no user
+          id AND a ``signal.task_id``, which core sets only for an execution
+          space. Inbound email and peer-install authors are ``system`` too,
+          but they post into a mailbox's or a shared space, never a task's,
+          so they carry no ``task_id`` and stay wrapped.
         """
         if not att.has_message:
             return True
         if att.ids.get("message_id"):
+            if att.author_type == "system":
+                return bool(att.ids.get("task_id")) and not att.author_user_id
             return (
                 att.ids.get("reason") == "role_scoped"
                 and att.author_type == "user"
@@ -1138,6 +1156,11 @@ class BurrowAdapter(BasePlatformAdapter):
                 space_id=att.ids.get("space_id", ""),
             )
         elif self.is_system_dispatch(att):
+            if task_id := att.ids.get("task_id"):
+                digest = hashlib.sha256(att.body.strip().encode()).hexdigest()
+                if self._dispatch_dedup.is_duplicate(f"{task_id}:{digest}"):
+                    self._log.debug("dropping the second copy of a dispatch for task %s", task_id)
+                    return None
             text = frame_system(body=att.body, ids=att.ids)
         else:
             text = wrap_untrusted(payload, body=att.body, header=att.header())

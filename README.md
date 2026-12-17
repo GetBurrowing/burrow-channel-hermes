@@ -501,7 +501,11 @@ The adapter decides this on the payload's shape, never on a name: no
 and no `author_type` / `author_user_id` / `author_id` (the task router's
 dispatch), or a role dispatch (the Historian's digest: `reason` is
 `role_scoped` and the author is core's reserved System participant id, which
-no account owns). Any other chat message carries its `message_id` and a real
+no account owns), or the router's own post in a task's space
+(`author_type` is `system`, no user id, and a `signal.task_id`, which core
+sets only for a task's space; email and peer-install authors are `system` too
+but carry no `task_id`). The second copy of one dispatch (same task, same
+text, within 5 minutes) is dropped. Any other chat message carries its `message_id` and a real
 author, so nothing typed into a space can take one of these shapes; chat from anyone outside
 `BURROW_TRUSTED_USER_IDS`, agents, email senders and peer installs included,
 stays wrapped. The body still gets the neutralisers, and
