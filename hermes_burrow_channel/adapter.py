@@ -110,6 +110,7 @@ from .burrow_client import (
     BurrowError,
     NotConnected,
     PushRefused,
+    dispatch_receipt_ids,
 )
 from .commands import gateway_command
 from .config import (
@@ -383,6 +384,14 @@ class _ApprovalAnswer:
     choice: str
     reply_to: str | None
     notice: str | None = None
+
+
+@dataclass(frozen=True)
+class _Dropped:
+    """An attention ``_classify`` dropped, with the reason code a dispatch
+    receipt reports (``burrow_client.REJECTION_REASONS``)."""
+
+    reason: str
 
 
 @dataclass
@@ -1089,18 +1098,18 @@ class BurrowAdapter(BasePlatformAdapter):
 
     def _classify(
         self, payload: dict[str, Any]
-    ) -> MessageEvent | _ConfirmAnswer | _ApprovalAnswer | None:
+    ) -> MessageEvent | _ConfirmAnswer | _ApprovalAnswer | _Dropped:
         att = parse_attention(payload)
         if not att.actionable:
             self._log.debug("dropping content-less attention (reason=%s)", att.ids.get("reason"))
-            return None
+            return _Dropped("content_less")
         if self.is_self_authored(att):
             self._log.debug("dropping self-authored message %s", att.ids.get("message_id"))
-            return None
+            return _Dropped("self_authored")
         message_id = att.ids.get("message_id")
         if message_id and self._dedup.is_duplicate(message_id):
             self._log.debug("dropping duplicate message %s", message_id)
-            return None
+            return _Dropped("duplicate_in_window")
 
         chat_id = att.reply_space_id or NO_SPACE_CHAT
         # A trusted owner's approve/cancel for the confirm this adapter
@@ -1160,7 +1169,7 @@ class BurrowAdapter(BasePlatformAdapter):
                 digest = hashlib.sha256(att.body.strip().encode()).hexdigest()
                 if self._dispatch_dedup.is_duplicate(f"{task_id}:{digest}"):
                     self._log.debug("dropping the second copy of a dispatch for task %s", task_id)
-                    return None
+                    return _Dropped("duplicate_in_window")
             text = frame_system(body=att.body, ids=att.ids)
         else:
             text = wrap_untrusted(payload, body=att.body, header=att.header())
@@ -1184,13 +1193,35 @@ class BurrowAdapter(BasePlatformAdapter):
         )
 
     async def _on_attention(self, payload: dict[str, Any]) -> None:
-        result = self._classify(payload)
-        if isinstance(result, _ConfirmAnswer):
-            await self._resolve_confirm(result)
-        elif isinstance(result, _ApprovalAnswer):
-            await self._resolve_approval(result)
-        elif result is not None:
-            await self.handle_message(result)
+        # A task-router dispatch (correlation_id + stage_id on the signal) is
+        # answered with a receipt: received once handed to Hermes, or rejected
+        # with the drop's reason code. Chat attentions report nothing. The
+        # receipt is fire-and-forget and never delays handle_message.
+        try:
+            result = self._classify(payload)
+            if isinstance(result, _Dropped):
+                self._report_dispatch(payload, result.reason)
+            elif isinstance(result, _ConfirmAnswer):
+                await self._resolve_confirm(result)
+            elif isinstance(result, _ApprovalAnswer):
+                await self._resolve_approval(result)
+            else:
+                self._report_dispatch(payload)
+                await self.handle_message(result)
+        except Exception:
+            self._report_dispatch(payload, "handler_error")
+            raise
+
+    def _report_dispatch(self, payload: dict[str, Any], reason: str | None = None) -> None:
+        # Chat attentions never reach the client here. A receipt is a report:
+        # nothing about sending it may stop or delay the message.
+        client = self.client
+        if client is None or dispatch_receipt_ids(payload) is None:
+            return
+        try:
+            client.report_dispatch(payload, reason)
+        except Exception as exc:  # noqa: BLE001
+            self._log.debug("dispatch receipt not sent: %s", type(exc).__name__)
 
     async def _resolve_confirm(self, answer: _ConfirmAnswer) -> None:
         """Run Hermes's handler for the one confirm answered and post its text."""

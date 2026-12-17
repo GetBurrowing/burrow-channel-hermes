@@ -16,6 +16,10 @@ Wire contract (core, origin/main):
   ``meeting_transcript``.
 - outbound, acked: ``reply``, ``reply_with_media``; fire-and-forget with the
   refusal recorded: ``typing``, ``reply_chunk``.
+- outbound, fire-and-forget: ``execution_event`` carrying a dispatch receipt
+  (``execution.received`` / ``execution.delivery_rejected``, see
+  ``report_dispatch``). Core answers it with a pushed ``execution_event_ack``
+  frame, not a ``phx_reply``, so nothing awaits it.
 
 Token hygiene: the token exists in exactly two places, ``BurrowConfig.token``
 (``repr=False``) and the query string built by ``socket_url()``. Every log
@@ -72,6 +76,37 @@ MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 # Sibling keeps the most recent 50 dedupe keys.
 DEDUPE_CAPACITY = 50
+
+# Dispatch receipts. A DISPATCH attention is one whose signal carries both a
+# `correlation_id` and a `stage_id` (core's task router mints them per
+# dispatch attempt); chat attentions carry neither and are never reported.
+RECEIVED = "execution.received"
+DELIVERY_REJECTED = "execution.delivery_rejected"
+# The only reason codes core accepts on a rejection (any other is stored as
+# "other"). Fixed codes, never prose: no message text reaches the payload.
+REJECTION_REASONS: tuple[str, ...] = (
+    "content_less",
+    "duplicate_in_window",
+    "self_authored",
+    "handler_error",
+)
+
+
+def dispatch_receipt_ids(payload: dict[str, Any]) -> tuple[str, str, str] | None:
+    """``(task_id, correlation_id, stage_id)`` for a dispatch attention, else
+    None. All three must be non-empty strings. ``task_id`` is read from the
+    signal, else from ``signal.metadata`` (where a system_event carries it);
+    core needs it to file the receipt against the task."""
+    signal = payload.get("signal") if isinstance(payload, dict) else None
+    if not isinstance(signal, dict):
+        return None
+    metadata = signal.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    task_id = signal.get("task_id") or metadata.get("task_id")
+    ids = (task_id, signal.get("correlation_id"), signal.get("stage_id"))
+    if all(isinstance(v, str) and v for v in ids):
+        return ids  # type: ignore[return-value]
+    return None
 
 
 def client_info() -> dict[str, Any]:
@@ -236,6 +271,7 @@ class BurrowClient:
         self._typing_refusals: dict[str, str] = {}
         self._chunk_refusals: dict[str, str] = {}
         self._bg: set[asyncio.Task] = set()
+        self._receipt_refusal_logged = False
         self.sessions = 0
         self.fatal_error: BurrowError | None = None
 
@@ -485,6 +521,8 @@ class BurrowClient:
             self._call("spaces_manifest", spaces if isinstance(spaces, list) else [])
         elif event == "meeting_transcript":
             self._call("meeting_transcript", payload)
+        elif event == "execution_event_ack":
+            self._on_execution_event_ack(payload)
         else:
             self._log.debug("ignoring event %s", event)
 
@@ -499,6 +537,7 @@ class BurrowClient:
         ident = attention_identity(payload)
         if ident in self._recent:
             self._log.debug("dropping duplicate attention inside the dedupe window")
+            self.report_dispatch(payload, "duplicate_in_window")
             return
         self._recent[ident] = now_ms
         while len(self._recent) > DEDUPE_CAPACITY:
@@ -618,6 +657,66 @@ class BurrowClient:
             raise AttachmentTooLarge("attachments exceed Burrow's 25 MiB total cap")
         payload = {"space_id": space_id, "content": content, "attachments": encoded}
         return await self.push("reply_with_media", payload, space_id)
+
+    def report_dispatch(self, attention: dict[str, Any], reason: str | None = None) -> None:
+        """Tell core what became of a dispatch attention: ``reason=None`` is
+        ``execution.received`` (handed to Hermes), a code from
+        ``REJECTION_REASONS`` is ``execution.delivery_rejected``. A chat
+        attention (no ``correlation_id`` + ``stage_id``) is ignored.
+
+        Fire-and-forget and never raises: a receipt is a report, and a lost one
+        must not delay or drop the message. The payload holds only ids and the
+        reason code, never message text or a token."""
+        try:
+            ids = dispatch_receipt_ids(attention)
+            if ids is None:
+                return
+            task_id, correlation_id, stage_id = ids
+            payload: dict[str, Any] = {"correlation_id": correlation_id, "stage_id": stage_id}
+            if reason is None:
+                event_type = RECEIVED
+                key = f"received:{correlation_id}:{self._config.runtime_id}"
+            else:
+                if reason not in REJECTION_REASONS:
+                    raise ValueError(f"unknown rejection reason {reason!r}")
+                event_type = DELIVERY_REJECTED
+                key = f"rejected:{correlation_id}:{reason}"
+                payload["reason"] = reason
+            body = {
+                "task_id": task_id,
+                "event_type": event_type,
+                "idempotency_key": key,
+                "payload": payload,
+            }
+        except Exception as exc:  # noqa: BLE001 - a receipt never stops delivery
+            self._log.debug("dispatch receipt not built: %s", type(exc).__name__)
+            return
+        ws = self._ws
+        if ws is None or not self.joined:
+            self._log.debug("%s not sent: the runtime channel is not joined", event_type)
+            return
+        frame = [self._join_ref, self._next_ref(), self._topic, "execution_event", body]
+
+        async def run() -> None:
+            try:
+                await self._send_frame(ws, frame)
+            except Exception as exc:  # noqa: BLE001 - fire-and-forget
+                self._log.debug("%s not sent: %s", event_type, type(exc).__name__)
+
+        self._spawn(run(), label="execution_event")
+
+    def _on_execution_event_ack(self, payload: dict[str, Any]) -> None:
+        # An older core refuses the receipt event types (`invalid_event_type`).
+        # That is expected and harmless, so it is logged once, at debug.
+        if payload.get("status") != "error" or self._receipt_refusal_logged:
+            return
+        self._receipt_refusal_logged = True
+        error = payload.get("error")
+        self._log.debug(
+            "execution_event refused by Burrow (%s); dispatch receipts are not "
+            "recorded by this server",
+            error[:120] if isinstance(error, str) else "no reason given",
+        )
 
     def send_typing(self, space_id: str, typing: bool) -> None:
         """Fire-and-forget; a refusal is recorded per space (``last_typing_refusal``)."""
