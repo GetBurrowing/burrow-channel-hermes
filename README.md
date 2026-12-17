@@ -428,7 +428,7 @@ An `attention` event becomes one Hermes `MessageEvent`:
 | `user_name` | `message.author` |
 | `message_id` | `signal.message_id` |
 | `raw_message` | the payload |
-| `text` | `wrap_untrusted(...)` around `message.content`, else `signal.prompt`; `frame_trusted(...)` instead for a trusted principal |
+| `text` | `wrap_untrusted(...)` around `message.content`, else `signal.prompt`; `frame_trusted(...)` instead for a trusted principal, `frame_system(...)` for a system dispatch |
 | `metadata` | empty: Hermes 1.0's native admission refuses any non-WhatsApp metadata key; the ids are in `raw_message` |
 
 `message.content` falling back to `signal.prompt` is the `system_event_prompt`
@@ -463,7 +463,7 @@ opt-in per agent and empty by default, and empty means every message is
 wrapped, as before. A message is delivered as an owner instruction only when
 all of these hold:
 
-- it is a chat message (a system_event never is);
+- it is a chat message (a system_event never is; see "System dispatches");
 - `message.author_type == "user"`;
 - `message.author_user_id` is in the list.
 
@@ -484,6 +484,26 @@ The body still gets the special-token and mention neutralisers, and the
 framing line is one line (newlines in the name are folded). A trusted
 owner's text is an instruction, not control: `allow_gateway_control` stays
 `False` on it, with one exception, the owner commands below.
+
+### System dispatches
+
+Work Burrow itself assigns (a task-router dispatch, a role or scheduled job)
+is not wrapped. It arrives as:
+
+```
+[Burrow system dispatch (reason <reason>, responsibility_key <key>, task_id <id>, stage_id <id>)]
+This is a work instruction from your own Burrow install (...), not a chat message from a person. ...
+<body>
+```
+
+The adapter decides this on the payload's shape, never on a name: no
+`message` key (a system_event), or a `message` with no `signal.message_id`
+and no `author_type` / `author_user_id` / `author_id` (the task router's
+dispatch). A chat message always carries its `message_id`, so nothing typed
+into a space can take that shape; chat from anyone outside
+`BURROW_TRUSTED_USER_IDS`, agents, email senders and peer installs included,
+stays wrapped. The body still gets the neutralisers, and
+`allow_gateway_control` stays `False`.
 
 ### Owner commands
 

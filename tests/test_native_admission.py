@@ -117,7 +117,8 @@ def _dispatch(a):
             }
         }
     )
-    assert event.source.chat_id == "sp-exec" and wrapped(event.text)
+    assert event.source.chat_id == "sp-exec"
+    assert event.text.startswith("[Burrow system dispatch (") and TAG not in event.text
     return event
 
 
