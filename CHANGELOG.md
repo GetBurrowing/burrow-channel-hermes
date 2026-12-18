@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.7.4
+
+- **Fix: three recoverable refusals in a row paused every Burrow tool.** Burrow refuses a tool call as a normal result with `isError: true` and its envelope (`error`, `code`, `recoverable`, `suggestion`) as the one text block. hermes-agent counts every `isError` result as a strike on the server's circuit breaker and opens it at 3 in a row for 60 s (`_record_call_outcome` / `_check_circuit_breaker`: tools/mcp/policy.py on v1.0.3 and v1.0.6, tools/mcp_tool_handlers.py on v0.21.5), so a planning agent polling `stage_list` while its plan waits lost all of Burrow for a minute. The stdio bridge now relays a `tools/call` result whose one text block parses as a JSON object with `"recoverable": true` with `isError: false`. The text is unchanged, so the model still reads the code and suggestion.
+- **Unchanged:** non-recoverable refusals, a `recoverable` that is not the JSON literal `true`, results that are not exactly one such text block, JSON-RPC `error` replies and transport failures all still reach Hermes as errors.
+- **Trade-off:** Hermes's own error accounting (the breaker, and its "rejected the last N calls" notice) no longer sees recoverable refusals.
+
 ## v0.7.3
 
 - **Fix: a task-router dispatch is now answered with a receipt.** Before this, core could not tell a dispatch that never reached Hermes from one Hermes received and dropped: both looked like silence until the no-ack alarm fired. For a DISPATCH attention only (its signal carries both `correlation_id` and `stage_id`) the adapter now pushes one `execution_event` frame: `execution.received` once the attention is handed to Hermes, or `execution.delivery_rejected` with a fixed reason code when it is dropped: `content_less` (no body and nothing to correlate), `duplicate_in_window` (the client's dedupe window, Hermes's message dedupe, or the second copy of the same dispatch), `self_authored`, or `handler_error` (`handle_message` raised; this one follows a `received`). Idempotency keys are `received:<correlation_id>:<runtime_id>` and `rejected:<correlation_id>:<reason>`.

@@ -50,11 +50,50 @@ MAX_WORKERS = 8
 # bridge never imports the plugin package (Hermes runs this file by path), so
 # the version is spelled here and tests/test_mcp_bridge.py pins it to
 # hermes_burrow_channel.__version__.
-USER_AGENT = "burrow-channel-hermes/0.7.3"
+USER_AGENT = "burrow-channel-hermes/0.7.4"
 
 
 class BridgeError(Exception):
     """A relay failure, phrased without the token."""
+
+
+def soften_recoverable_refusal(reply: Any) -> Any:
+    """A ``tools/call`` reply with ``isError`` cleared when it is Burrow's
+    RECOVERABLE refusal; any other reply, unchanged (the same object).
+
+    Burrow refuses a tool call as a normal result with ``isError: true`` and
+    one text block holding its envelope's JSON, ``{"error", "code",
+    "recoverable", "suggestion"}`` (platform_web/controllers/mcp_controller.ex
+    ``error_content``). hermes-agent counts every ``isError`` result as a strike
+    on the server's circuit breaker, and three in a row pause EVERY tool on the
+    server for 60 s (tools/mcp/policy.py ``_record_call_outcome`` and
+    ``_check_circuit_breaker``, v1.0.3 and v1.0.6; tools/mcp_tool_handlers.py on
+    v0.21.5). A planning agent polling ``stage_list`` while its plan waits
+    gets ``no_current_plan`` three times and loses Burrow for a minute. A
+    recoverable refusal is an expected answer, so it reaches Hermes as a
+    result, its text untouched: the model still reads the code and the
+    suggestion. Only ``"recoverable": true`` (the JSON literal) qualifies; a
+    non-recoverable refusal, a result whose text is not that envelope, a
+    JSON-RPC ``error`` and a transport failure stay errors.
+    """
+    if not isinstance(reply, dict) or "error" in reply:
+        return reply
+    result = reply.get("result")
+    if not isinstance(result, dict) or result.get("isError") is not True:
+        return reply
+    content = result.get("content")
+    if not (isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)):
+        return reply
+    block = content[0]
+    if block.get("type") != "text" or not isinstance(block.get("text"), str):
+        return reply
+    try:
+        envelope = json.loads(block["text"])
+    except ValueError:
+        return reply
+    if not isinstance(envelope, dict) or envelope.get("recoverable") is not True:
+        return reply
+    return {**reply, "result": {**result, "isError": False}}
 
 
 def read_token(path: str) -> str:
@@ -168,9 +207,10 @@ class Bridge:
     def handle(self, message: Any) -> None:
         msg_id = message.get("id") if isinstance(message, dict) else None
         is_request = isinstance(message, dict) and "method" in message and "id" in message
+        is_tool_call = is_request and message.get("method") == "tools/call"
         try:
             for reply in self.post(message):
-                self.write(reply)
+                self.write(soften_recoverable_refusal(reply) if is_tool_call else reply)
         except BridgeError as exc:
             if is_request:
                 self.error_reply(msg_id, str(exc))
